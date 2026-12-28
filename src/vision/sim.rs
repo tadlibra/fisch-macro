@@ -1,0 +1,216 @@
+// Mô phỏng 6 loại cần trên ảnh thật. Cần thư mục ảnh: FISCH_SIM=<thư mục> cargo test sim -- --nocapture
+use super::*;
+use std::collections::VecDeque;
+use std::fmt::Write;
+
+struct Lcg(u32);
+impl Lcg {
+    fn next(&mut self, n: i32) -> i32 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((self.0 >> 8) % n as u32) as i32
+    }
+}
+
+fn load(dir: &str, n: &str) -> Frame {
+    let b = std::fs::read(format!("{dir}/{n}.raw")).unwrap();
+    Frame { w: 840, h: 257, p: b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() }
+}
+
+fn copy(a: &Frame, x: i32, y: i32, b: &mut Frame, tx: i32, ty: i32) {
+    if (0..b.w).contains(&tx) {
+        b.p[(ty * b.w + tx) as usize] = a.px(x, y);
+    }
+}
+
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // thư viện cần là biến chung
+
+#[test]
+fn six_rods() {
+    let Ok(dir) = std::env::var("FISCH_SIM") else { return };
+    let _one = ONE.lock();
+    let skins = Path::new(&dir).join("skins_rs");
+    let _ = std::fs::remove_dir_all(&skins);
+    load_skins(&skins).unwrap();
+    for n in ["orig", "cat", "milk", "black", "white", "blue", "snow", "note", "guitar", "noreel"] {
+        println!("find {n} top {}", find(&load(&dir, n), true).unwrap_or(-1));
+    }
+    assert!(find(&load(&dir, "noreel"), true).is_none());
+    let (mut trace, mut worst) = (String::new(), vec![]);
+    for (i, (name, bl, br)) in [("orig", 763, 1157), ("cat", 800, 1120), ("milk", 730, 1188), ("snow", 783, 1127), ("note", 921, 999), ("guitar", 803, 1117)].into_iter().enumerate() {
+        for shrink in [false, true] {
+            if shrink {
+                load_skins(&skins).unwrap();
+            }
+            let odd = name == "guitar";
+            let src = load(&dir, name);
+            let top = find(&src, true).unwrap_or(87);
+            let (l, r) = (bl - 539, br - 539);
+            let (full, cx) = (r - l + 1, 420);
+            let mut rnd = Lcg(5);
+            let mut bg = src.clone();
+            for y in top - 2..top + 64 {
+                for x in l - 3..=r + 3 {
+                    copy(&src, 34 + (x - l + 3) % (l - 40), y, &mut bg, x, y);
+                }
+            }
+            let noise: Vec<i32> = (0..65536).map(|_| rnd.next(7) - 3).collect();
+            let (mut bar, mut vb, mut fish, mut goal, mut w, mut hold) = (389.0f64, 0.0, 389.0f64, 389.0f64, full, false);
+            let mut q = VecDeque::from([false, false]);
+            let mut p = Pilot::default();
+            let mut v: Option<Vision> = None;
+            let (mut err, mut max, mut inside, mut count, mut slow, mut spent) = (0.0f64, 0.0f64, 0, 0, 0.0f64, 0.0f64);
+            for t in 0..800i32 {
+                if t > 40 {
+                    q.push_back(hold);
+                    vb += if q.pop_front().unwrap() { 700.0 } else { -700.0 } * 0.016;
+                    bar += vb * 0.016;
+                    if shrink && t > 300 {
+                        let tw = if (t / 250) % 2 == 0 { (full as f64 * 0.42) as i32 } else { full };
+                        w += (tw - w).signum() * (tw - w).abs().min(12);
+                    }
+                    let half = w as f64 / 2.0;
+                    if bar < half {
+                        (bar, vb) = (half, 0.0);
+                    }
+                    if bar > 778.0 - half {
+                        (bar, vb) = (778.0 - half, 0.0);
+                    }
+                    if t > 70 {
+                        if rnd.next(60) == 0 {
+                            goal = (20 + rnd.next(738)) as f64;
+                        }
+                        fish += ((goal - fish) * 0.05).clamp(-5.0, 5.0);
+                    }
+                }
+                let mut f = bg.clone();
+                if i == 2 {
+                    for y in top + 16..top + 46 {
+                        for x in 32..808 {
+                            if (x + y / 2 + t) % 90 < 14 && y % 30 > 8 && y % 30 < 20 {
+                                f.p[(y * 840 + x) as usize] = 0xF0F0F0;
+                            }
+                        }
+                    }
+                }
+                let b_left = (31.0 + bar - (w - 1) as f64 / 2.0).round_ties_even() as i32;
+                for y in top + 3..top + 58 {
+                    for u in 0..w {
+                        let mut sx = l + if u < w / 2 { u } else { full - (w - u) };
+                        if (sx - cx).abs() < 9 {
+                            sx = cx - 10;
+                        }
+                        copy(&src, sx, y, &mut f, b_left + u, y);
+                    }
+                }
+                let fx = (31.0 + fish).round_ties_even() as i32;
+                for y in 0..62 {
+                    for u in -4..=4 {
+                        copy(&src, cx + u, top + y, &mut f, fx + u, top + y);
+                    }
+                }
+                for (k, c) in f.p.iter_mut().enumerate() {
+                    let ch = |s: usize| (((*c >> (8 * s) & 255) as i32 + noise[(k * 4 + s + t as usize * 7919) & 65535]).clamp(0, 255) as u32) << (8 * s);
+                    *c = ch(0) | ch(1) | ch(2);
+                }
+                if t == 0 || t == 280 {
+                    v = Some(Vision::begin(&f, top, odd));
+                    if t == 0 {
+                        continue;
+                    }
+                }
+                let v = v.as_mut().unwrap();
+                let at = std::time::Instant::now();
+                v.update(&f, true);
+                let ms = at.elapsed().as_secs_f64() * 1000.0;
+                spent += ms;
+                slow = slow.max(ms);
+                writeln!(trace, "{name} {} {t} {:.1} {:.1} {} {:.3} {}", shrink as i32, v.fish, v.bar, v.bar_w, v.cost, v.learned as i32).unwrap();
+                hold = v.learned && p.hold(v.fish, v.bar, v.bar_w, t as f64 * 0.016);
+                if v.learned {
+                    let e = (v.bar - bar).abs();
+                    err += e;
+                    max = max.max(e);
+                    count += 1;
+                    inside += ((fish - bar).abs() <= w as f64 / 2.0) as i32;
+                }
+            }
+            let share = 100 * inside / count.max(1);
+            println!("{name:6} shrink {shrink:5} barErr {:.1} max {max:.0} inside {share}% avg {:.2} ms max {slow:.1} ms  {}", err / count as f64, spent / 800.0, v.unwrap().finish());
+            // thanh của "note" chỉ rộng 78 px, "guitar" bị bóp là hai ca khó đã biết
+            worst.push((name, count > 700 && share >= if name == "note" { 50 } else if odd { 65 } else { 88 }));
+        }
+    }
+    std::fs::write(Path::new(&dir).join("trace_rs.txt"), trace).unwrap();
+    assert!(worst.iter().all(|w| w.1), "{worst:?}");
+    assert_eq!(library().len(), 6);
+}
+
+// Trang chủ Roblox có khung giống thanh câu nhưng không có vạch cá ở giữa
+#[test]
+fn home_page() {
+    let Ok(dir) = std::env::var("FISCH_SIM") else { return };
+    let f = load(&dir, "home");
+    let top = find(&f, false);
+    println!("home top {top:?}");
+    assert!(find(&f, true).is_none());
+    if let Some(t) = top {
+        assert!(!Vision::begin(&f, t, false).centred);
+    }
+}
+
+// Hai cần có thanh giống hệt nhau vẫn là hai mục riêng
+#[test]
+fn rods_sharing_a_bar() {
+    let _one = ONE.lock();
+    let dir = std::env::temp_dir().join(format!("fisch_rods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old: Vec<u8> = [40u32].iter().chain(&vec![7; MARK + 40 * K]).flat_map(|v| v.to_le_bytes()).collect(); // file kiểu cũ, chưa có tên cần
+    std::fs::write(dir.join("Rod Of The Zenith.skin"), &old).unwrap();
+    load_skins(&dir).unwrap();
+    let hold = |n: &str| {
+        *HELD_ROD.lock().unwrap() = n.into();
+        own(library()[0].clone()).name()
+    };
+    assert_eq!(hold(""), "Rod Of The Zenith");
+    assert_eq!(hold("Leviathan's Fang Rod"), "Leviathan's Fang Rod");
+    assert_eq!(hold("Rod Of The Zenith"), "Rod Of The Zenith");
+    assert_eq!(hold("Leviathans Fang Red"), "Leviathan's Fang Rod"); // OCR sai chữ
+    assert!(library()[0].rename("Cần của tôi"));
+    assert_eq!(hold("Leviathan's Fang Rod"), "Cần của tôi"); // người dùng đổi tên vẫn nhận ra
+    load_skins(&dir).unwrap(); // mở lại app
+    assert_eq!(library().len(), 2);
+    assert_eq!(hold("Leviathan's Fang Rod"), "Cần của tôi");
+    assert_eq!(hold("Rod Of The Zenith"), "Rod Of The Zenith");
+    assert_eq!(library().len(), 2);
+    HELD_ROD.lock().unwrap().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Phát lại các khung hình chụp từ game: FISCH_REPLAY=thư mục <ms>.raw kèm Skins
+#[test]
+fn replay() {
+    let Ok(dir) = std::env::var("FISCH_REPLAY") else { return };
+    let _one = ONE.lock();
+    load_skins(&Path::new(&dir).join("Skins")).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".raw").map(String::from)).collect();
+    names.sort();
+    let mut v: Option<(Vision, i32)> = None;
+    let mut old = false;
+    for n in names {
+        let f = load(&dir, &n);
+        let on = (2..f.h - 92).any(|t| layout(&f, t).is_some());
+        if v.is_none() || (on && !old) {
+            if let Some(t) = find(&f, false) {
+                v = Some((Vision::begin(&f, t, false), t));
+            }
+        }
+        old = on;
+        if let Some((v, t)) = &mut v {
+            let l = [0, -1, 1].iter().any(|d| layout(&f, *t + d).is_some());
+            let seen = v.update(&f, l);
+            assert!(on || !v.still_on(l, false, seen), "{n}: hết thanh câu mà vẫn tưởng đang kéo");
+            println!("{n} any {} layout {} seen {} fish {:.0} score {:.2} bar {:.0} w {} cost {:.1} base {:.1}", on as i32, l as i32, seen as i32, v.fish, v.fish_score, v.bar, v.bar_w, v.cost, v.base_cost);
+        }
+    }
+}
