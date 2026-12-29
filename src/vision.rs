@@ -89,12 +89,34 @@ fn progress(f: &Frame, t: i32) -> bool {
     end(CX - HALF_PROG, 1) && end(CX + HALF_PROG, 1)
 }
 
+fn low(c: u32) -> i32 {
+    (c & 255).min(c >> 8 & 255).min(c >> 16 & 255) as i32
+}
+
+// Duskwire trong chỗ tối: ruột thanh tiến trình đen như cảnh nên progress() không thấy. Chỉ còn viền sáng của nó
+// và vạch cá trắng cao 61 px
+fn dusk_outline(f: &Frame, t: i32) -> bool {
+    let a = t + 83;
+    let line = |x: i32| low(f.px(x, a)) - low(f.px(x, a - 2)) >= 25 && low(f.px(x, a + 10)) - low(f.px(x, a + 12)) >= 25;
+    let (l, r) = (CX - HALF_PROG + 4, CX + HALF_PROG - 3);
+    let n = (l..r).step_by(6).len();
+    if (l..r).step_by(6).filter(|&x| line(x)).count() * 10 < n * 7 {
+        return false; // lửa cháy trên thanh tiến trình che được tới 1/4
+    }
+    let white = |x: i32| (3..=57).step_by(3).filter(|k| low(f.px(x, t + k)) > 200).count() >= 16; // trên 19, vệt chém cắt ngang
+    let mut run = 0;
+    (L0..L0 + N).any(|x| {
+        run = if white(x) { run + 1 } else { 0 };
+        run >= 5
+    })
+}
+
 // None = không có giao diện; Some(true) = vạch cá đang ở chính giữa
 pub fn layout(f: &Frame, t: i32) -> Option<bool> {
     if t < 2 || t + 95 >= f.h {
         return None;
     }
-    if progress(f, t) {
+    if progress(f, t) || dusk_outline(f, t) {
         return Some(centred(f, t));
     }
     let (mut l, mut r, mut n) = (0, 0, 0);
@@ -152,18 +174,19 @@ pub fn appeared(before: &Frame, f: &Frame, t: i32) -> bool {
 pub fn hotbar(f: &Frame) -> bool {
     let sum = |x: i32, y: i32| [0, 8, 16].iter().map(|s| (f.px(x, y) >> s & 255) as i32).sum::<i32>();
     let line = |y: i32| (114..728).step_by(4).filter(|&x| sum(x, y - 1) - sum(x, y + 1) >= 15).count() >= 115; // trên 154 cột
-    selected_slot(f).is_some() || (f.h > 202 && (194..=200).any(line))
+    let pinion = || HELD_ROD.lock().unwrap().to_lowercase().contains("pinion"); // chỉ mới thử với cần này
+    selected_slot(f).is_some() || (pinion() && f.h > 202 && (194..=200).any(line))
 }
 
 // Ô đồ đang cầm có viền trắng rộng 67 px quanh nền tối; trả về x của viền trái
 pub fn selected_slot(f: &Frame) -> Option<i32> {
-    let low = |c: u32| (c & 255).min(c >> 8 & 255).min(c >> 16 & 255);
-    let white = |x: i32, inside: i32| {
+    // tên cần dài (Champions Rod) có chữ chạy sát viền: chỉ cần tối ở một trong ba cột cạnh viền
+    let white = |x: i32, way: i32| {
         let rows = (204..252.min(f.h)).step_by(3);
         let m = rows.len();
-        m > 0 && rows.filter(|&y| low(f.px(x, y)) > 200 && low(f.px(x + inside, y)) < 150).count() as f64 >= m as f64 * 0.9
+        m > 0 && rows.filter(|&y| low(f.px(x, y)) > 200 && (2..=4).any(|k| low(f.px(x + k * way, y)) < 150)).count() as f64 >= m as f64 * 0.9
     };
-    (4..f.w - 72).find(|&x| white(x, 4) && [66, 67, 65].iter().any(|k| white(x + k, -4)))
+    (4..f.w - 72).find(|&x| white(x, 1) && [66, 67, 65].iter().any(|k| white(x + k, -1)))
 }
 
 // Nút SHAKE trong ảnh cả cửa sổ game (quy về rộng 1919): chữ sáng nằm giữa đĩa tối, có vòng tròn sáng bao quanh.
@@ -421,6 +444,9 @@ pub struct Vision {
     pub learned: bool,
     pub mine: Option<Arc<Skin>>,
     owned: bool,
+    noted: bool, // đã thấy nốt nhạc của Duskwire: từ đó bám nốt thay vì mép thanh
+    note_seen: bool,
+    note_lost: i32, // số khung liền không thấy nốt
     top: i32, // y của đỉnh vạch cá
     marker: Vec<u32>,
     start: Vec<Rc<Vec<u32>>>,
@@ -441,11 +467,44 @@ pub struct Vision {
     skip: i32,
 }
 
+// Nốt nhạc trắng luôn nằm giữa thanh Duskwire, chép từ game: # trắng, . không trắng, + viền mờ. Hàng đầu ở top + 20
+const NOTE: [&str; 24] = [
+    "........+.........",
+    "........+.........",
+    "........+.........",
+    "........++........",
+    "........+#........",
+    "........+##.......",
+    "........+###......",
+    "........+####+....",
+    "........+#####+...",
+    "........+#######..",
+    "........+#++####+.",
+    "........+#....###+",
+    "........+#.....+##",
+    "........+#......##",
+    "........+#......#+",
+    "........+#......++",
+    "....+#++##.....++.",
+    "..+#######.....+..",
+    ".+########........",
+    ".+########........",
+    ".+########........",
+    ".+#######+........",
+    "..+#####+.........",
+    "...+#++...........",
+];
+const NOTE_MID: i32 = 7; // cột của NOTE nằm đúng giữa thanh
+
+fn is_dusk(name: &str) -> bool {
+    name.split_whitespace().any(|w| alike("Duskwire", w)) // trước tên có thể lẫn enchant
+}
+
 impl Vision {
     pub fn begin(f: &Frame, top: i32, odd: bool) -> Vision {
         let c = HALF_TRACK as f64;
         let mut v = Vision {
-            fish: c, bar: c, bar_w: 0.0, cost: 0.0, fish_score: 0.0, learned: false, mine: None, owned: false, top,
+            fish: c, bar: c, bar_w: 0.0, cost: 0.0, fish_score: 0.0, learned: false, mine: None, owned: false, noted: false, note_seen: false, note_lost: 0, top,
             marker: (0..MARK as i32).map(|y| f.px(CX, top + y)).collect(),
             start: vec![], tmpl: vec![], bg: vec![], bg_known: vec![], full_w: 0, w: 0, left: 0, scaled: false, base_cost: 0.0,
             centred: odd || layout(f, top) == Some(true), good: 0, total: 0, bad: 0, tries: 0, tick: 0, skip: 0,
@@ -496,10 +555,10 @@ impl Vision {
     // Tìm cần đã biết khớp nhất với khung hình (kể cả khi cá đã chạy khỏi giữa)
     fn reuse(&mut self, f: &Frame) {
         let mut all = library();
-        // biết đang cầm cần nào thì không lấy dữ liệu của cần khác, trừ khi vào giữa chừng: lúc đó không tự học được
+        // Thanh Duskwire rất hẹp, lọt vào trong thanh của cần khác: biết chắc đang cầm cần khác thì bỏ nó ra
         let held = HELD_ROD.lock().unwrap().clone();
-        if !held.is_empty() && self.centred {
-            all.retain(|k| k.is_rod(&held) || k.unnamed());
+        if !held.is_empty() && !is_dusk(&held) {
+            all.retain(|k| !is_dusk(&k.name()) && !is_dusk(&k.rod.lock().unwrap()));
         }
         if all.is_empty() {
             return;
@@ -528,11 +587,9 @@ impl Vision {
                 }
                 let (q, fx) = (self.strip(f), self.fish as i32);
                 let mut at = None;
-                // cần thanh hẹp (Duskwire) lọt vào trong thanh rộng của cần khác
-                if seam(f, self.top, self.fish as i32).is_some_and(|b| b.2 > 0.9 && b.1 > k.w + 12) {
-                    continue;
-                }
-                if let Some(l) = self.seen_bar(f, k.w) {
+                // thanh hẹp của cần khác lọt vừa trong thanh rộng: thấy rõ là rộng hơn thì chỉ còn so hoạ tiết
+                let wider = seam(f, self.top, self.fish as i32).is_some_and(|b| b.2 > 0.9 && b.1 > k.w + 12);
+                if let Some(l) = self.seen_bar(f, k.w).filter(|_| !wider) {
                     best = 1.0; // thấy chắc chắn, màu có thể khác lúc học
                     hit = Some((k.clone(), l, k.w, self.fish, self.top, q));
                     break;
@@ -673,7 +730,7 @@ impl Vision {
     // Còn đang kéo cá không. Nền có thể trùng màu vạch cá, nên chỉ cần lạ không thấy được bố cục mới xét vạch cá,
     // và khi đã học thì hình thanh cũng phải khớp
     pub fn still_on(&self, layout: bool, odd: bool, seen: bool) -> bool {
-        layout || (odd && seen && self.fish_score > 0.85 && (!self.learned || self.fits()))
+        layout || (seen && self.note_seen) || (odd && seen && self.fish_score > 0.85 && (!self.learned || self.fits()))
     }
 
     pub fn fits(&self) -> bool {
@@ -684,8 +741,15 @@ impl Vision {
     // layout = bố cục đang hiện rõ. Không rõ mà vạch cá cũng mờ là đang bị chớp che: đừng học gì từ khung hình đó
     pub fn update(&mut self, f: &Frame, layout: bool) -> bool {
         self.track_fish(f); // mờ mà bố cục còn rõ thì cứ dùng vị trí cá trước đó
-        if !layout && self.fish_score < 0.85 {
+        let note = if self.dusky() { self.dusk_mid(f) } else { None };
+        self.note_seen = note.is_some();
+        if !layout && self.fish_score < 0.85 && !(self.note_seen && self.fish_score >= 0.7) {
             return false;
+        }
+        if self.follow_note(note) {
+            self.total += 1;
+            self.good += 1;
+            return true;
         }
         if !self.learned {
             self.reuse(f);
@@ -705,7 +769,7 @@ impl Vision {
             let fits = self.fits();
             if fits {
                 self.good += 1;
-                if self.good >= 30 && self.mine.is_none() && self.w == self.full_w {
+                if self.good >= 30 && self.mine.is_none() && !self.noted && self.w == self.full_w {
                     self.remember();
                     self.owned = true;
                 }
@@ -731,6 +795,109 @@ impl Vision {
             }
             self.learn(Rc::new(s)); // vào giữa chừng thì không biết thanh ở đâu, học sẽ sai
         }
+        true
+    }
+
+    fn dusky(&self) -> bool {
+        let held = HELD_ROD.lock().unwrap().clone();
+        self.noted || is_dusk(&held) || [6, 54].iter().all(|i| gap(self.marker[*i], 0xFFFFFF) < 40) // tên có thể đọc sai
+    }
+
+    // Giữa thanh Duskwire theo nốt nhạc; None nếu không thấy hoặc bị vạch cá che gần hết
+    fn note(&self, f: &Frame) -> Option<f64> {
+        let white = |x: i32, y: i32| low(f.px(L0 + x, y)) > 150;
+        let wide = NOTE[0].len() as i32;
+        let (fx, mut best) = (self.fish.round() as i32, (0.7, None));
+        for dy in -3..=3 {
+            let y0 = self.top + 20 + dy;
+            let lit: Vec<Vec<bool>> = (0..NOTE.len() as i32).map(|r| (0..N).map(|x| white(x, y0 + r)).collect()).collect();
+            let tall: Vec<usize> = (0..N as usize).map(|x| lit.iter().filter(|r| r[x]).count()).collect();
+            for l in 0..=N - wide {
+                if tall[l as usize..(l + wide) as usize].iter().sum::<usize>() < 18 {
+                    continue; // quá ít điểm trắng, khỏi so hình
+                }
+                let (mut on, mut all, mut stray, mut dark) = (0, 0, 0, 0);
+                for (row, lit) in NOTE.iter().zip(&lit) {
+                    for (i, c) in row.bytes().enumerate() {
+                        let x = l + i as i32;
+                        if (x - fx).abs() < 7 {
+                            continue;
+                        }
+                        match c {
+                            b'#' => (on, all) = (on + lit[x as usize] as i32, all + 1),
+                            b'.' => (stray, dark) = (stray + lit[x as usize] as i32, dark + 1),
+                            _ => {}
+                        }
+                    }
+                }
+                let score = on as f64 / all.max(1) as f64 - 2.0 * stray as f64 / dark.max(1) as f64;
+                if all >= 25 && score > best.0 {
+                    best = (score, Some((l + NOTE_MID) as f64));
+                }
+            }
+        }
+        best.1
+    }
+
+    // Cảnh sáng thì nốt cũng đen như thanh, không thấy được; bù lại thanh hiện rõ. Trả về giữa thanh
+    fn dusk_bar(&self, f: &Frame) -> Option<f64> {
+        if !self.noted && !is_dusk(&HELD_ROD.lock().unwrap()) {
+            return None;
+        }
+        seam(f, self.top, self.fish as i32).filter(|b| b.2 > 0.95 && (68..=125).contains(&b.1)).map(|b| b.0 as f64 + (b.1 - 1) as f64 / 2.0)
+    }
+
+    // Mép trái thanh Duskwire là một vạch sáng mảnh, cao hết thanh. Trả về chỗ của nốt nhạc suy từ mép đó
+    fn dusk_edge(&self, f: &Frame) -> Option<f64> {
+        let light = |x: i32, y: i32| { let c = f.px(L0 + x, self.top + y); (c & 255).max(c >> 8 & 255).max(c >> 16 & 255) as i32 };
+        let score = |x: i32| {
+            let mut all: Vec<i32> = (13..49).map(|y| light(x, y) - light(x - 2, y)).collect();
+            let hit = all.iter().filter(|d| **d >= 5).count();
+            all.sort_unstable();
+            if hit >= 31 { all[18].min(40) } else { 0 }
+        };
+        let (mut best, mut at) = (0, None);
+        for x in (0..N - 58).filter(|x| (*x as f64 - self.fish).abs() > 8.0) {
+            let s = score(x);
+            if s * 9 > best * 10 {
+                (best, at) = (s, Some(x as f64 + 37.0));
+            }
+        }
+        at
+    }
+
+    // Nốt nhạc nhấp nháy, chỉ thấy chừng 4 trên 10 khung hình; mép thanh thì gần như luôn thấy
+    fn dusk_mid(&self, f: &Frame) -> Option<f64> {
+        let edge = self.dusk_edge(f);
+        if let Some(n) = self.note(f) {
+            return Some(edge.filter(|e| (e - n).abs() < 6.0).unwrap_or(n));
+        }
+        // chưa thấy nốt lần nào thì chưa chắc là Duskwire; nhảy xa trong một khung hình là nhận nhầm dây câu
+        edge.filter(|e| (self.noted || is_dusk(&HELD_ROD.lock().unwrap())) && (!self.noted || self.note_lost > 5 || (e - self.bar).abs() < 80.0)).or_else(|| self.dusk_bar(f))
+    }
+
+    fn follow_note(&mut self, note: Option<f64>) -> bool {
+        self.note_lost = if note.is_some() { 0 } else { self.note_lost + 1 };
+        let bar = match note {
+            Some(x) => x,
+            None if !self.noted => return false,
+            None if self.note_lost <= 20 => self.bar, // vạch cá hoặc hiệu ứng che trong chốc lát
+            None => return false,
+        };
+        if !self.noted {
+            self.noted = true;
+            self.mine = library().into_iter().find(|k| is_dusk(&k.name()) || is_dusk(&k.rod.lock().unwrap()));
+            let w = self.mine.as_ref().map_or(116, |k| k.w);
+            (self.full_w, self.w) = (w, w.min(78)); // thanh rộng 10% track
+            self.tmpl = self.mine.as_ref().map_or(vec![0; w as usize * K], |k| k.tmpl.clone());
+            (self.bg, self.bg_known) = (vec![0; N as usize * K], vec![false; N as usize]); // mất nốt lâu thì quay về dò mép thanh
+            self.owned = true;
+        }
+        // thanh không ra ngoài track, nên nốt sát mép cho biết thanh rộng tối đa bao nhiêu
+        self.w = self.w.min((2.0 * bar.min(N as f64 - bar)) as i32 + 2).max(60);
+        (self.bar, self.bar_w, self.cost) = (bar, self.w as f64, 0.0);
+        self.left = ((bar - self.w as f64 / 2.0) as i32).clamp(0, N - self.w);
+        self.learned = true;
         true
     }
 
@@ -968,17 +1135,22 @@ fn steps(f: &Frame, top: i32) -> Option<(Vec<i32>, i32)> {
     let at = |top: i32| {
         let step = |x: i32| {
             let one = |a: i32, b: i32| f.diff(L0 + x, top + a, L0 + x, top + b);
-            (one(13, 17).min(one(14, 18)) + one(48, 43).min(one(47, 42))).min(80)
+            let (up, down) = (one(13, 17).min(one(14, 18)), one(48, 43).min(one(47, 42)));
+            ((up + down).min(80), up.min(down))
         };
-        let all: Vec<i32> = (0..N).map(step).collect();
-        let mut sorted = all.clone();
-        sorted.sort_unstable();
-        let usual = sorted[N as usize * 8 / 10]; // thanh dài nhất cũng chừa lại từng này cột ở ngoài
-        (all, usual)
+        let (all, both): (Vec<i32>, Vec<i32>) = (0..N).map(step).unzip();
+        let usual = |v: &[i32]| {
+            let mut sorted = v.to_vec();
+            sorted.sort_unstable();
+            sorted[N as usize * 8 / 10] // thanh dài nhất cũng chừa lại từng này cột ở ngoài
+        };
+        (usual(&both) >= 4, (usual(&all), all))
     };
     // giao diện hay rung vài pixel: lấy độ lệch dọc trúng mép track nhất
-    let best = [0, -1, 1, -2, 2, -3, 3, -4, 4].iter().map(|d| top + d).filter(|t| *t >= 0).map(at).reduce(|a, b| if b.1 > a.1 + 2 { b } else { a })?;
-    (best.1 >= 8).then_some(best)
+    // Lệch 3, 4 px thì một mép của thanh trắng trông như mép track và mọi thứ đảo ngược; mép track thật thì đổi màu cả trên lẫn dưới
+    let better = |a: (bool, (i32, Vec<i32>)), b: (bool, (i32, Vec<i32>))| if b.0 as i32 * 1000 + b.1.0 > a.0 as i32 * 1000 + a.1.0 + 2 { b } else { a };
+    let (_, (usual, all)) = [0, -1, 1, -2, 2, -3, 3, -4, 4].iter().map(|d| top + d).filter(|t| *t >= 0).map(at).reduce(better)?;
+    (usual >= 8).then_some((all, usual))
 }
 
 // Thanh nhô khỏi track vài pixel trên và dưới. Đi dọc qua mép track thì cột ngoài thanh đổi màu (cảnh sang track),

@@ -284,6 +284,8 @@ fn sees_shake_button() {
 // Không cầm gì thì không ô nào sáng viền, nhưng thanh đồ vẫn đang hiện (màu đo từ ảnh chụp game)
 #[test]
 fn hotbar_without_item() {
+    let _one = ONE.lock();
+    *HELD_ROD.lock().unwrap() = "Pinion's Aria".into();
     let mut f = Frame { w: WIDTH, h: 261, p: vec![0x3B2A26; (WIDTH * 261) as usize] };
     assert!(!hotbar(&f));
     for y in 197..261 {
@@ -292,6 +294,8 @@ fn hotbar_without_item() {
         }
     }
     assert!(selected_slot(&f).is_none() && hotbar(&f));
+    HELD_ROD.lock().unwrap().clear();
+    assert!(!hotbar(&f)); // cần khác: như 2.0.1
 }
 
 // Duskwire thanh rất hẹp, lọt vào trong thanh của cần khác: không được lấy dữ liệu của nó cho cần đó
@@ -299,7 +303,7 @@ fn hotbar_without_item() {
 fn other_rods_do_not_use_duskwire() {
     let _one = ONE.lock();
     let dir = std::env::temp_dir().join("fisch_dusk_test");
-    for held in ["Fast Rod", ""] {
+    for held in ["Fast Rod"] {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy("Skins/Duskwire.skin", dir.join("Duskwire.skin")).unwrap();
@@ -320,4 +324,112 @@ fn other_rods_do_not_use_duskwire() {
     }
     HELD_ROD.lock().unwrap().clear();
     let _ = std::fs::remove_dir_all(&dir);
+}
+// Cầm Duskwire mà cảnh sau thanh tối gần bằng track, hoặc tên bị đọc lẫn enchant: vẫn phải nhận ra
+#[test]
+fn duskwire_over_dark_scene() {
+    let _one = ONE.lock();
+    let dir = std::env::temp_dir().join("fisch_dusk_dark_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy("Skins/Duskwire.skin", dir.join("Duskwire.skin")).unwrap();
+    load_skins(&dir).unwrap();
+    let k = library()[0].clone();
+    let (top, l) = (87, HALF_TRACK - 58);
+    for held in ["Duskwire", "Yu etid Duskwire", ""] {
+        *HELD_ROD.lock().unwrap() = held.into();
+        for (scene, dark) in [(0, 0..0), (1, 0..330), (2, 250..600)] {
+            for centred in [true, false] {
+                let mut f = Frame { w: WIDTH, h: 257, p: (0..WIDTH * 257).map(|i| if dark.contains(&(i % WIDTH)) { 0x232328 } else { 0x909090 }).collect() };
+                let mut put = |x: i32, y: i32, c: u32| f.p[((top + y) * WIDTH + L0 + x) as usize] = c;
+                (16..46).for_each(|y| (0..N).for_each(|x| put(x, y, 0x202028))); // track
+                for y in 11..51 {
+                    let r = (0..K).min_by_key(|r| (ROWS[*r] - y).abs()).unwrap();
+                    (0..k.w).for_each(|x| put(l + x, y, k.tmpl[x as usize * K + r]));
+                }
+                (0..61).for_each(|y| (-4..5).for_each(|x| put(HALF_TRACK + x, y, 0xFFFFFF))); // vạch cá
+                let v = Vision::begin(&f, top, centred);
+                assert!(v.learned && v.bar_w == 116.0 && (v.bar - HALF_TRACK as f64).abs() < 6.0, "{held} scene {scene} centred {centred}: learned {} w {} bar {}", v.learned, v.bar_w, v.bar);
+            }
+        }
+    }
+    HELD_ROD.lock().unwrap().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Duskwire trong chỗ tối: cá ra ngoài thì thanh đen lẫn vào cảnh, chỉ còn nốt nhạc trắng giữa thanh. Chạy cả vòng nhìn và lái
+#[test]
+fn duskwire_follows_its_note() {
+    let _one = ONE.lock();
+    let _ = load_skins(Path::new("Skins"));
+    let (top, half) = (87, 39.0);
+    for held in ["Duskwire", ""] {
+        *HELD_ROD.lock().unwrap() = held.into();
+        let (mut off, mut inside, mut n) = (0.0f64, 0, 0);
+        for seed in 1..=6u32 {
+            let mut rnd = Lcg(seed);
+            let draw = |bar: f64, fish: f64, seed: i32| {
+                let mut f = Frame { w: WIDTH, h: 257, p: vec![0x09090B; (WIDTH * 257) as usize] };
+                let mut put = |x: i32, y: i32, c: u32| if (0..N).contains(&x) { f.p[((top + y) * WIDTH + L0 + x) as usize] = c };
+                (16..46).for_each(|y| (0..N).for_each(|x| put(x, y, 0x020202)));
+                let (b, a) = (bar.round() as i32, fish.round() as i32);
+                (11..51).for_each(|y| (b - 39..b + 39).for_each(|x| put(x, y, 0x010101)));
+                for (r, row) in NOTE.iter().enumerate() {
+                    for (i, c) in row.bytes().enumerate() {
+                        put(b - NOTE_MID + i as i32, 20 + r as i32, match c { b'#' => 0xE5E5E5, b'+' => 0x606060, _ => 0 });
+                    }
+                }
+                (0..61).for_each(|y| (a - 4..a + 5).for_each(|x| put(x, y, 0xFFFFFF)));
+                (0..40).for_each(|i| put(a - 60 + i * 3 + seed % 5, i + 5, 0x109878)); // vệt chém ngang vạch cá
+                f
+            };
+            let (mut bar, mut vb, mut fish, mut goal) = (389.0f64, 0.0f64, 389.0f64, 389.0f64);
+            let mut v = Vision::begin(&draw(bar, fish, 0), top, true);
+            let (mut p, mut lag) = (Pilot::default(), std::collections::VecDeque::from(vec![false; 4]));
+            for i in 0..1500 {
+                if rnd.next(60) == 0 { goal = (60 + rnd.next(658)) as f64; }
+                if i > 100 { fish += ((goal - fish) * 0.06).clamp(-4.0, 4.0); }
+                let f = draw(bar, fish, i);
+                let seen = v.update(&f, false);
+                let on = seen && v.learned && p.hold(v.fish, v.fish, v.bar, v.bar_w, i as f64 * 0.02);
+                if i > 200 {
+                    off = off.max((v.bar - bar).abs());
+                    inside += ((fish - bar).abs() < half) as i32;
+                    n += 1;
+                }
+                lag.push_back(on);
+                vb += if lag.pop_front().unwrap() { 26.0 } else { -26.0 }; // 1300 px/s², đo trong game
+                bar += vb * 0.02;
+                if !(half..=N as f64 - half).contains(&bar) { (bar, vb) = (bar.clamp(half, N as f64 - half), -0.5 * vb); }
+            }
+        }
+        println!("held {held:?} lệch nhất {off:.0} px, cá trong thanh {}%", inside * 100 / n);
+        assert!(off < 16.0 && inside * 100 / n > 75, "{held:?} {off} {inside}/{n}");
+    }
+    HELD_ROD.lock().unwrap().clear();
+}
+
+// Champions Rod: chữ trên ô chạy sát viền trắng, vẫn phải biết là đang cầm
+#[test]
+fn slot_with_long_name() {
+    let mut f = Frame { w: WIDTH, h: 261, p: vec![0x3B2A26; (WIDTH * 261) as usize] };
+    let mut fill = |x0: i32, x1: i32, y0: i32, y1: i32, c: u32| (y0..y1).for_each(|y| (x0..x1).for_each(|x| f.p[(y * WIDTH + x) as usize] = c));
+    fill(110, 178, 197, 261, 0xFFFFFF);
+    fill(111, 177, 198, 261, 0x0E0E0E);
+    fill(113, 175, 215, 230, 0xF8F8F8); // chữ
+    assert_eq!(selected_slot(&f), Some(110));
+}
+
+// Thanh trắng rộng chạm mép phải: mép của chính thanh trông như mép track, đừng nhận phần track tối bên kia làm thanh
+#[test]
+fn white_bar_at_the_end() {
+    let (top, w) = (87, 427);
+    for l in [0, 175, N - w] {
+        let mut f = Frame { w: WIDTH, h: 257, p: vec![0x2A2220; (WIDTH * 257) as usize] };
+        let mut fill = |x0: i32, x1: i32, y0: i32, y1: i32, c: u32| (y0..y1).for_each(|y| (x0..x1).for_each(|x| f.p[(y * WIDTH + x) as usize] = c));
+        fill(L0, L0 + N, top + 16, top + 46, 0x0C0A0A);
+        fill(L0 + l, L0 + l + w, top + 11, top + 51, 0xF0F0F0);
+        let (left, wide, _) = seam(&f, top, l + w / 2).unwrap();
+        assert!((left - l).abs() < 3 && (wide - w).abs() < 5, "{l}: {left} {wide}");
+    }
 }
