@@ -3,15 +3,15 @@ use super::*;
 use std::collections::VecDeque;
 use std::fmt::Write;
 
-struct Lcg(u32);
+pub struct Lcg(pub u32);
 impl Lcg {
-    fn next(&mut self, n: i32) -> i32 {
+    pub fn next(&mut self, n: i32) -> i32 {
         self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
         ((self.0 >> 8) % n as u32) as i32
     }
 }
 
-fn load(dir: &str, n: &str) -> Frame {
+pub fn load(dir: &str, n: &str) -> Frame {
     let b = std::fs::read(format!("{dir}/{n}.raw")).unwrap();
     Frame { w: 840, h: 257, p: b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() }
 }
@@ -22,7 +22,7 @@ fn copy(a: &Frame, x: i32, y: i32, b: &mut Frame, tx: i32, ty: i32) {
     }
 }
 
-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // thư viện cần là biến chung
+pub static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // thư viện cần là biến chung
 
 #[test]
 fn six_rods() {
@@ -212,5 +212,71 @@ fn replay() {
             assert!(on || !v.still_on(l, false, seen), "{n}: hết thanh câu mà vẫn tưởng đang kéo");
             println!("{n} any {} layout {} seen {} fish {:.0} score {:.2} bar {:.0} w {} cost {:.1} base {:.1}", on as i32, l as i32, seen as i32, v.fish, v.fish_score, v.bar, v.bar_w, v.cost, v.base_cost);
         }
+    }
+}
+
+// Người chơi thu nhỏ cửa sổ Roblox giữa lúc kéo: khung hình thấp hẳn đi, app không được sập
+#[test]
+fn window_shrinks_mid_reel() {
+    let _one = ONE.lock();
+    let tall = Frame { w: WIDTH, h: 367, p: vec![0x204060; (WIDTH * 367) as usize] };
+    for h in [0, 40, 100, 150, 200] {
+        let low = Frame { w: WIDTH, h, p: vec![0x204060; (WIDTH * h) as usize] };
+        let mut v = Vision::begin(&tall, 180, true);
+        v.update(&low, true);
+        Vision::begin(&low, 180, true).update(&low, true);
+        appeared(&low, &low, 180);
+        assert!(find(&low, false).is_none() && selected_slot(&low).is_none() && crate::rodname::mask(&low).is_none());
+    }
+}
+
+// Cần trang trí che kín hai mép thanh câu (vd. Chasm-Stalker): vẫn tìm ra nhờ thanh tiến trình
+#[test]
+fn progress_bar_alone() {
+    let mut f = Frame { w: WIDTH, h: 257, p: vec![0x50403A; (WIDTH * 257) as usize] };
+    assert!(find(&f, false).is_none());
+    for y in 168..=178 {
+        for x in CX - HALF_PROG - 1..=CX + HALF_PROG {
+            let border = y == 168 || y == 178 || x == CX - HALF_PROG - 1 || x == CX + HALF_PROG;
+            f.p[(y * WIDTH + x) as usize] = if border { 0x7C5A58 } else if x < CX { 0xA24343 } else { 0x17110F };
+        }
+    }
+    assert_eq!(find(&f, false), Some(85));
+}
+
+// Ảnh thật lúc đánh Megalodon: vào giữa chừng, thanh đang bị bóp còn 411 px, vạch cá lệch trái
+#[test]
+fn joins_with_squeezed_bar() {
+    let Ok(dir) = std::env::var("FISCH_SIM") else { return };
+    let _one = ONE.lock();
+    load_skins(Path::new("Skins")).unwrap();
+    let f = load(&dir, "mega");
+    let t0 = std::time::Instant::now();
+    let v = Vision::begin(&f, find(&f, false).unwrap(), false);
+    println!("mega fish {} bar {} w {} {:?}", v.fish, v.bar, v.bar_w, t0.elapsed());
+    assert!(v.learned && (v.fish - 225.0).abs() < 4.0 && (v.bar - 205.0).abs() < 8.0 && (v.bar_w - 411.0).abs() < 10.0);
+}
+
+// Duskwire: thanh đen chuyển màu dần trên nền gần đen, vào giữa chừng dễ đoán lệch chỗ
+#[test]
+fn finds_dark_bar() {
+    let Ok(dir) = std::env::var("FISCH_SIM") else { return };
+    let _one = ONE.lock();
+    load_skins(Path::new("Skins")).unwrap();
+    for (name, fish, bar) in [("note2", 296.0, 80.0), ("dusk", 389.0, 389.0)] {
+        let f = load(&dir, name);
+        let v = Vision::begin(&f, find(&f, false).unwrap(), false);
+        println!("{name} fish {} bar {} w {}", v.fish, v.bar, v.bar_w);
+        assert!((v.fish - fish).abs() < 3.0 && (v.bar - bar).abs() < 3.0);
+    }
+}
+
+// FISCH_FULL = thư mục ảnh cả cửa sổ game 1920x1009; tên bắt đầu bằng "shake" là ảnh có nút
+#[test]
+fn sees_shake_button() {
+    let Ok(dir) = std::env::var("FISCH_FULL") else { return };
+    for p in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+        let f = Frame { w: 1920, h: 1009, p: std::fs::read(&p).unwrap().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+        assert_eq!(shake_button(&f).is_some(), p.file_name().unwrap().to_string_lossy().starts_with("shake"), "{p:?}");
     }
 }

@@ -7,13 +7,16 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{sleep, spawn};
+use std::thread::spawn;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[cfg(test)]
+mod world;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(i32)]
@@ -72,11 +75,27 @@ pub fn stop() {
     hold(false);
 }
 
+fn sleep(d: Duration) {
+    #[cfg(test)]
+    if world::with(|w| w.pass(d.as_secs_f64() * 1000.0)).is_some() {
+        return;
+    }
+    std::thread::sleep(d);
+}
+
 fn ms() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = world::with(|w| w.now()) {
+        return t as u64;
+    }
     static T: OnceLock<Instant> = OnceLock::new();
     T.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 fn secs() -> f64 {
+    #[cfg(test)]
+    if let Some(t) = world::with(|w| w.now()) {
+        return t / 1000.0;
+    }
     static T: OnceLock<Instant> = OnceLock::new();
     T.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
@@ -111,7 +130,7 @@ pub fn start(quit_pressed: impl Fn() + Send + 'static) {
     });
     spawn(|| {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        let mut e = Engine { game: std::ptr::null_mut(), odd: false, usual_top: 87, last_slot: 0, bites: (0, 0), cut_off: false, name_ink: vec![], rod_slot: None };
+        let mut e = Engine::new();
         while !STOPPED.load(SeqCst) {
             if e.ready() {
                 let t = ms();
@@ -196,6 +215,13 @@ pub fn focus() {
 }
 
 fn hold(on: bool) {
+    #[cfg(test)]
+    if let Some(down) = world::with(|w| w.mouse_down()) {
+        if HELD.swap(on, SeqCst) != on || (on && !down) {
+            world::with(|w| w.mouse(on));
+        }
+        return;
+    }
     // chạm chuột thật giữa chừng sẽ nhả nút mà macro không biết: nhìn trạng thái thật để bấm lại
     let lost = on && unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0;
     if HELD.swap(on, SeqCst) != on || lost {
@@ -204,11 +230,48 @@ fn hold(on: bool) {
 }
 
 fn key(vk: u8) {
+    #[cfg(test)]
+    if world::with(|w| w.key(vk)).is_some() {
+        return sleep(Duration::from_millis(15));
+    }
     unsafe {
         let sc = MapVirtualKeyW(vk as u32, 0) as u8;
         keybd_event(vk, sc, 0, 0);
         sleep(Duration::from_millis(15));
         keybd_event(vk, sc, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+// Chụp một vùng màn hình, thu về cỡ như cửa sổ rộng 1919 (s = tỉ lệ cửa sổ hiện tại)
+fn grab(x: i32, y: i32, w: i32, h: i32, s: f64) -> Option<Frame> {
+    let (fw, fh) = if (s - 1.0).abs() < 0.002 { (w, h) } else { ((w as f64 / s).round() as i32, (h as f64 / s) as i32) };
+    unsafe {
+        let src = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(src);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: fw, biHeight: -fh, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let mut f = None;
+        if !bmp.is_null() {
+            let old = SelectObject(dc, bmp);
+            let ok = if (s - 1.0).abs() < 0.002 {
+                BitBlt(dc, 0, 0, fw, fh, src, x, y, SRCCOPY)
+            } else {
+                SetStretchBltMode(dc, HALFTONE);
+                StretchBlt(dc, 0, 0, fw, fh, src, x, y, w, h, SRCCOPY)
+            };
+            GdiFlush();
+            if ok != 0 {
+                let p = std::slice::from_raw_parts(bits as *const u32, (fw * fh) as usize);
+                f = Some(Frame { w: fw, h: fh, p: p.iter().map(|c| c & 0xFFFFFF).collect() });
+            }
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), src);
+        f
     }
 }
 
@@ -220,13 +283,22 @@ struct Engine {
     bites: (u32, u64),     // số lần cá cắn và lần chờ lâu nhất (ms), để biết bao lâu là hụt
     cut_off: bool,         // lượt kéo trước bị ngắt giữa chừng (rời cửa sổ game): kéo tiếp thì vẫn là cần đó
     name_ink: Vec<u8>,     // hình chữ của tên cần lần trước, chưa đổi thì khỏi đọc lại
+    dry: u32,              // số lần liên tiếp bỏ sớm vì có vẻ chưa quăng được
     rod_slot: Option<i32>, // x của ô để cần, biết được sau lần bấm đầu tiên
 }
 
 impl Engine {
+    fn new() -> Engine {
+        Engine { game: std::ptr::null_mut(), odd: false, usual_top: 87, last_slot: 0, bites: (0, 0), cut_off: false, name_ink: vec![], rod_slot: None, dry: 0 }
+    }
+
     fn ready(&mut self) -> bool {
         if !running() || STOPPED.load(SeqCst) {
             return false;
+        }
+        #[cfg(test)]
+        if let Some(front) = world::with(|w| w.front()) {
+            return front;
         }
         unsafe {
             if self.game.is_null() || IsWindow(self.game) == 0 {
@@ -253,6 +325,10 @@ impl Engine {
     }
 
     fn capture(&self) -> Option<Frame> {
+        #[cfg(test)]
+        if let Some(f) = world::with(|w| w.capture()) {
+            return Some(f);
+        }
         let (ox, oy, cw, ch) = self.client()?;
         if cw < 400 {
             return None;
@@ -260,40 +336,25 @@ impl Engine {
         let s = cw as f64 / 1919.0;
         let x = ox + (cw as f64 / 2.0 - vision::CX as f64 * s) as i32;
         let y = oy + (ch as f64 * 0.74) as i32;
-        let (w, h) = ((vision::WIDTH as f64 * s) as i32, (ch as f64 * 0.255) as i32);
-        let (fw, fh) = (vision::WIDTH, (h as f64 / s) as i32);
-        unsafe {
-            let src = GetDC(std::ptr::null_mut());
-            let dc = CreateCompatibleDC(src);
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: fw, biHeight: -fh, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
-            let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            let mut f = None;
-            if !bmp.is_null() {
-                let old = SelectObject(dc, bmp);
-                let ok = if (s - 1.0).abs() < 0.002 {
-                    BitBlt(dc, 0, 0, fw, fh, src, x, y, SRCCOPY)
-                } else {
-                    SetStretchBltMode(dc, HALFTONE);
-                    StretchBlt(dc, 0, 0, fw, fh, src, x, y, w, h, SRCCOPY)
-                };
-                GdiFlush();
-                if ok != 0 {
-                    let p = std::slice::from_raw_parts(bits as *const u32, (fw * fh) as usize);
-                    f = Some(Frame { w: fw, h: fh, p: p.iter().map(|c| c & 0xFFFFFF).collect() });
-                }
-                SelectObject(dc, old);
-                DeleteObject(bmp);
-            }
-            DeleteDC(dc);
-            ReleaseDC(std::ptr::null_mut(), src);
-            f
+        grab(x, y, (vision::WIDTH as f64 * s) as i32, (ch as f64 * 0.255) as i32, s)
+    }
+
+    // Tâm nút SHAKE đang hiện trên màn hình
+    fn shake_button(&self) -> Option<(i32, i32)> {
+        #[cfg(test)]
+        if let Some(b) = world::with(|w| w.button()) {
+            return b;
         }
+        let (x, y, w, h) = self.client()?;
+        vision::shake_button(&grab(x, y, w, h, w as f64 / 1919.0)?)
     }
 
     // Chuột nằm ngoài game (vd. màn hình khác) thì click sẽ trúng cửa sổ khác
     fn mouse_into_game(&self) {
+        #[cfg(test)]
+        if world::with(|_| ()).is_some() {
+            return;
+        }
         let Some((x, y, w, h)) = self.client() else { return };
         let mut p = POINT::default();
         unsafe {
@@ -326,8 +387,10 @@ impl Engine {
                 NO_SLOTS.store(false, SeqCst); // có thể lúc nãy game đang tải: lần sau thử cầm cần lại
                 // dây có thể còn ngoài nước, quăng tiếp chỉ là thu dây: cất cần, hold_rod sẽ rút lại
                 if self.rod_slot.is_some() && self.ready() {
+                    log("press rod key, no fish".into());
                     key(0x30 + SLOT.get() as u8);
                     self.wait(500);
+                    self.rod_slot = None; // ô vừa tin có thể không phải cần
                 }
             }
         }
@@ -364,31 +427,39 @@ impl Engine {
             self.rod_slot = None;
             self.last_slot = SLOT.get();
         }
-        if NO_SLOTS.load(SeqCst) {
-            return true; // không nhìn thấy viền ô đồ: thôi tự cầm cần
-        }
         let selected = |e: &Engine| e.capture().and_then(|f| vision::selected_slot(&f));
-        if let Some(rod) = self.rod_slot {
-            for _ in 0..12 {
-                // sau khi câu xong thanh đồ cần chút thời gian để hiện lại
-                match selected(self) {
-                    Some(x) if (x - rod).abs() <= 2 => return true,
-                    Some(_) => break,
-                    None if !self.wait(50) => return false,
-                    None => {}
+        if NO_SLOTS.load(SeqCst) {
+            // lần trước không thấy viền ô đồ nên thôi tự cầm cần; giờ thấy lại thì ô đang cầm chính là cần vừa câu
+            let Some(x) = selected(self) else { return true };
+            log(format!("hotbar is back, rod slot x {x}"));
+            self.rod_slot = Some(x);
+            NO_SLOTS.store(false, SeqCst);
+        }
+        // Đang cầm sẵn thì thôi. Chưa biết ô nào là cần thì tạm tin ô đang cầm: quăng không ăn thì fishing() mới bấm phím.
+        // Sau khi câu xong thanh đồ ẩn hiện vài lần, có lúc gần 2 giây; bấm phím sớm là cất mất cần
+        for _ in 0..if self.rod_slot.is_some() { 40 } else { 10 } {
+            match selected(self) {
+                Some(x) if self.rod_slot.is_none_or(|rod| (x - rod).abs() <= 2) => {
+                    self.rod_slot = Some(x);
+                    return true;
                 }
+                Some(_) => break,
+                None if !self.wait(50) => return false,
+                None => {}
             }
         }
         for _ in 0..2 {
             log("press rod key".into());
             key(0x30 + SLOT.get() as u8);
-            if !self.wait(500) {
-                return false;
-            }
-            if let Some(x) = selected(self) {
-                self.rod_slot = Some(x);
-                log(format!("rod slot x {x}"));
-                return self.wait(300);
+            for _ in 0..12 {
+                if !self.wait(100) {
+                    return false;
+                }
+                if let Some(x) = selected(self) {
+                    self.rod_slot = Some(x);
+                    log(format!("rod slot x {x}"));
+                    return self.wait(300);
+                }
             }
         }
         NO_SLOTS.store(true, SeqCst); // bấm 2 lần nên trạng thái trở về như cũ
@@ -401,9 +472,11 @@ impl Engine {
         let before = self.capture();
         let mut changed = 0;
         self.odd = false;
-        key(NAV_KEY);
         let start = ms();
-        let mut nav = start;
+        let mut nav = false; // đã bật UI Navigation chưa; bật khi chưa có nút SHAKE thì Enter sẽ mở menu của Roblox
+        let (mut button, mut since) = (None, start); // nút đang thấy và thấy từ lúc nào
+        let mut looked = 0;
+        let patience = (self.bites.1 * 2).max(6000); // bỏ sớm 2 lần không ăn thua thì chờ đủ lâu như thường
         let limit = if self.bites.0 >= 3 { (self.bites.1 * 3 + 3000).min(SHAKE_TIMEOUT_MS) } else { SHAKE_TIMEOUT_MS };
         while self.ready() && ms() - start < limit {
             let f = self.capture();
@@ -414,6 +487,7 @@ impl Engine {
                     let t = self.find_stable(1000);
                     if t.is_some() || !self.ready() {
                         if t.is_some() {
+                            self.dry = 0;
                             self.bites = (self.bites.0 + 1, self.bites.1.max(bite));
                         }
                         return t;
@@ -422,19 +496,35 @@ impl Engine {
                     shot(f, "false");
                 }
             }
+            if !nav && self.rod_slot.is_some() && self.dry < 2 && ms() - start > patience {
+                log("cast failed".into());
+                self.dry += 1;
+                return None;
+            }
             // shortcut: camera xoay mạnh lúc shake có thể bị nhầm là cần lạ; reel tự thoát sau 1,5 giây nếu không học được gì
-            let odd = matches!((&f, &before), (Some(f), Some(b)) if f.h == b.h && vision::appeared(b, f, self.usual_top));
+            let odd = matches!((&f, &before), (Some(f), Some(b)) if f.h == b.h && vision::appeared(b, f, self.usual_top) && vision::selected_slot(f).is_none()); // còn thanh đồ thì chỉ là chữ trên màn hình đổi
             changed = if odd { changed + 1 } else { 0 };
             if changed == 6 {
                 self.odd = true;
                 log("odd rod".into());
                 return Some(self.usual_top);
             }
-            if ms() - nav > 6000 {
-                key(NAV_KEY);
-                nav = ms();
+            if !nav || ms() - looked > 300 {
+                looked = ms();
+                let b = self.shake_button();
+                if b.is_none() || b != button {
+                    (button, since) = (b, looked);
+                }
+                if b.is_some() && (!nav || looked - since > 1000) {
+                    log(format!("shake at {b:?}, nav key")); // Enter mãi mà nút không đổi chỗ: navigation đang tắt
+                    key(NAV_KEY);
+                    (nav, since) = (true, ms());
+                    sleep(Duration::from_millis(50));
+                }
             }
-            key(0x0D);
+            if nav {
+                key(0x0D);
+            }
             sleep(Duration::from_millis(SHAKE_MS));
         }
         if self.ready() {
@@ -449,7 +539,7 @@ impl Engine {
         let end = ms() + for_ms;
         let (mut last, mut n) = (-1, 0);
         loop {
-            let t = self.capture().and_then(|f| vision::find(&f, !vision::has_saved()));
+            let t = self.capture().filter(|f| vision::selected_slot(f).is_none()).and_then(|f| vision::find(&f, !vision::has_saved())); // còn thanh đồ là giao diện cũ đang trượt đi
             match t {
                 Some(t) if (t - last).abs() <= 1 => {
                     n += 1;
@@ -479,17 +569,22 @@ impl Engine {
         log(format!("reel top {top}{}", if v.learned { format!(" reuse w {}", v.bar_w) } else { String::new() }));
         shot(&last, "start");
         let t0 = secs();
-        let (mut alive, mut told) = (t0, false);
+        let (mut alive, mut told, mut slots) = (t0, false, 0);
         let mut push = (t0, 0.0); // lúc bắt đầu giữ chuột và vị trí thanh khi đó; khoảng 2 giây đầu game giữ thanh đứng yên
         while self.ready() {
             let Some(f) = self.capture() else { break };
             let t = secs();
+            // thanh đồ hiện lại là cá đã lên hoặc đã mất: bấm chuột tiếp chỉ làm cần giật
+            slots = if vision::selected_slot(&f).is_some() { slots + 1 } else { 0 };
+            if slots >= 2 {
+                break;
+            }
             let mut layout = [0, -1, 1].iter().any(|d| vision::layout(&f, top + d).is_some());
-            if t - t0 < 1.0 {
-                // giao diện còn trượt nốt vài pixel: bám theo và học lại
+            if t - t0 < 1.0 || (self.odd && !v.learned) {
+                // giao diện còn trượt nốt vài pixel, hoặc tưởng cần lạ mà giờ thấy bố cục thật: bám theo và học lại
                 if let Some(n) = vision::find(&f, !vision::has_saved()) {
                     let off = (n - top).abs();
-                    if off <= 20 && (!layout || off > 1) {
+                    if !layout || (2..=20).contains(&off) {
                         top = n;
                         self.usual_top = n;
                         self.odd = false;
@@ -507,7 +602,8 @@ impl Engine {
             if t - alive > 1.4 {
                 break; // chiêu của một số cần chớp che giao diện gần 1 giây
             }
-            if !seen {
+            // không còn bố cục mà hình thanh cũng không khớp: thường là cá đã lên, vị trí đoán được lúc này là bừa
+            if !seen || !(layout || self.odd || !v.learned || v.fits()) {
                 hold(ms() / 40 % 2 == 0);
                 log("blind".into());
                 sleep(Duration::from_millis(5));

@@ -2,11 +2,10 @@
 use crate::config::{self, tr, Opt, AFTER, CAST, ENGLISH, KD, QUIT, SLOT, TOGGLE, TOPMOST};
 use crate::engine::{self, Stage};
 use crate::sea::{self, Sea, Sprite};
-use crate::vision::{self, Skin};
+use crate::vision;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -21,14 +20,11 @@ const WOOD: u32 = 0x6B3F26;
 const WOOD_DARK: u32 = 0x4A2A1A;
 const PLANK: u32 = 0x8E5A36;
 const CREAM: u32 = 0xFFEFC9;
-const SHELL: u32 = 0xE3C9A0;
 const SUN: u32 = 0xFFD34D;
 const CORAL: u32 = 0xFF7A59;
-const LIST: (i32, i32) = (426, 684); // phần cuộn được của bảng cần
-const ROW: i32 = 52;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Id { Lang, Min, Close, Name(usize), Forget(usize), Slide(usize), Key(usize), Top, Go }
+pub enum Id { Lang, Min, Close, Slide(usize), Key(usize), Top, Go }
 
 #[derive(PartialEq)]
 pub enum Act { None, Minimize, Close, Topmost }
@@ -110,12 +106,12 @@ struct Look { size: i32, scale: i32, bold: bool, outline: bool, wrap: i32 }
 const BODY: Look = Look { size: 12, scale: 2, bold: false, outline: false, wrap: 0 };
 const HEAD: Look = Look { bold: true, ..BODY };
 
-struct Canvas { p: Vec<u32>, fonts: Fonts, clip: (i32, i32) }
+struct Canvas { p: Vec<u32>, fonts: Fonts }
 
 impl Canvas {
     fn rect(&mut self, (x, y, w, h): Rect, c: u32) {
         let (x0, x1) = (x.clamp(0, W), (x + w).clamp(0, W));
-        for y in y.max(self.clip.0)..(y + h).min(self.clip.1) {
+        for y in y.max(0)..(y + h).min(H) {
             if x1 > x0 {
                 self.p[(y * W + x0) as usize..(y * W + x1) as usize].fill(c);
             }
@@ -151,8 +147,8 @@ impl Canvas {
         }
     }
 
-    fn sprite(&mut self, s: Sprite, x: i32, y: i32, scale: i32, flip: bool, tint: u32) {
-        sea::each(s, tint, flip, |i, j, c| self.rect((x + i * scale, y + j * scale, scale, scale), c));
+    fn sprite(&mut self, s: Sprite, x: i32, y: i32, scale: i32, flip: bool) {
+        sea::each(s, flip, |i, j, c| self.rect((x + i * scale, y + j * scale, scale, scale), c));
     }
 
     // x, y là góc trên trái của chữ; trả về kích thước đã phóng to
@@ -197,10 +193,7 @@ pub struct Ui {
     focus: Option<Id>, // chỉ hiện viền khi dùng bàn phím
     asking: Option<usize>,
     keys_back: Option<Instant>,
-    editing: Option<(Arc<Skin>, String, bool)>, // cần, tên đang gõ, còn bôi chọn cả tên
-    sure: Option<Arc<Skin>>,
     note: Option<(&'static str, Instant)>,
-    scroll: i32,
     caught: i32,
     last_fish: f32,
     flip: bool,
@@ -213,9 +206,9 @@ impl Ui {
         sea.step(0.0);
         let fonts = Fonts { dc: unsafe { CreateCompatibleDC(std::ptr::null_mut()) }, made: HashMap::new(), seen: HashMap::new() };
         Ui {
-            c: Canvas { p: vec![0; (W * H) as usize], fonts, clip: (0, H) },
-            sea, spots: vec![], mouse: (-1, -1), hover: None, pressed: None, focus: None, asking: None, keys_back: None, editing: None,
-            sure: None, note: None, scroll: 0, caught: 0, last_fish: 0.0, flip: false, stepped: Instant::now(),
+            c: Canvas { p: vec![0; (W * H) as usize], fonts },
+            sea, spots: vec![], mouse: (-1, -1), hover: None, pressed: None, focus: None, asking: None, keys_back: None,
+            note: None, caught: 0, last_fish: 0.0, flip: false, stepped: Instant::now(),
         }
     }
 
@@ -300,22 +293,7 @@ impl Ui {
 
         self.gauge(stage);
 
-        // số liệu
-        let reels = engine::REELS.load(SeqCst);
-        if reels > self.caught {
-            self.sea.catch();
-        }
-        self.caught = reels;
-        let frames = engine::FRAMES.load(SeqCst);
-        let share = if frames == 0 { "–".into() } else { format!("{:.0}%", 100.0 * engine::INSIDE.load(SeqCst) as f64 / frames as f64) };
-        let t = engine::worked_secs();
-        let time = if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) };
-        for (x, n, cap) in [(50, reels.to_string(), tr("lượt kéo cá", "fish reeled")), (302, share, tr("giữ cá trong thanh", "fish kept in bar")), (650, time, tr("thời gian câu", "time fishing"))] {
-            self.c.text(x, 301, &n, SUN, Look { scale: 3, outline: true, ..HEAD });
-            self.c.text(x, 344, cap, 0xFFFFFF, Look { outline: true, ..BODY });
-        }
-
-        self.rods();
+        self.stats();
         self.settings();
 
         let r = (320, 704, 240, 52);
@@ -358,70 +336,25 @@ impl Ui {
             self.flip = f < self.last_fish;
             self.last_fish = f;
         }
-        self.c.sprite(sea::CLOWN, fx - 34, 190, 4, self.flip, 0);
+        self.c.sprite(sea::CLOWN, fx - 34, 190, 4, self.flip);
         self.sea.hook = hooked.then_some((fx / 4, 48)); // dây câu nối thẳng xuống con cá
     }
 
-    fn rods(&mut self) {
+    fn stats(&mut self) {
         self.c.panel(Kind::Wood, (28, 376, 404, 324), WOOD, BARK, false);
-        self.c.text(52, 391, tr("Cần đã học", "Learned rods"), CREAM, HEAD);
-        let all = vision::library();
-        if all.is_empty() {
-            let t = tr("Chưa có cần nào. Cứ câu bình thường, con cá đầu tiên sẽ dạy macro thanh của cần bạn đang cầm.", "No rods yet. Just fish as usual: the first fish teaches the macro what your rod's bar looks like.");
-            self.c.text(52, 432, t, SHELL, Look { wrap: 344, ..BODY });
-            return;
+        self.c.text(52, 391, tr("Thống kê", "Stats"), CREAM, HEAD);
+        let reels = engine::REELS.load(SeqCst);
+        if reels > self.caught {
+            self.sea.catch();
         }
-        let (total, room) = (all.len() as i32 * ROW, LIST.1 - LIST.0);
-        self.scroll = self.scroll.clamp(0, (total - room).max(0));
-        for (i, k) in all.iter().enumerate() {
-            let y = LIST.0 + i as i32 * ROW - self.scroll;
-            if y + ROW <= LIST.0 || y >= LIST.1 {
-                continue;
-            }
-            self.c.clip = LIST;
-            self.c.sprite(sea::ROD, 44, y + 6, 3, false, k.tint());
-            let sure = self.sure.as_ref().is_some_and(|s| Arc::ptr_eq(s, k));
-            let word = if sure { tr("Xoá thật?", "Delete?") } else { tr("Quên", "Forget") };
-            let w = self.c.width(word, BODY) + 16;
-            let r = (408 - w, y + 6, w, 40);
-            self.button(Id::Forget(i), r, if sure { 0xB4432F } else { PLANK });
-            self.c.centred((r.0, r.1 - 2, r.2, r.3), word, CREAM, BODY);
-            let r = (88, y + 6, 408 - w - 92, 40);
-            self.spots.push((Id::Name(i), r));
-            let edit = self.editing.as_ref().filter(|e| Arc::ptr_eq(&e.0, k)).map(|e| (e.1.clone(), e.2));
-            if edit.is_some() || self.focus == Some(Id::Name(i)) || inside(r, self.mouse.0, self.mouse.1) {
-                self.c.panel(Kind::Well, r, WOOD_DARK, if edit.is_some() || self.focus == Some(Id::Name(i)) { SUN } else { BARK }, false);
-            }
-            let room = r.2 - 14;
-            let mut t = edit.as_ref().map_or_else(|| k.name(), |e| e.0.clone());
-            let full = t.chars().count();
-            while self.c.width(&t, BODY) > room {
-                if edit.is_some() { t.remove(0); } else { t.pop(); } // đang gõ thì giữ phần cuối
-            }
-            if edit.is_none() && t.chars().count() < full {
-                t.pop();
-                t.push('…');
-            }
-            let w = self.c.width(&t, BODY);
-            if let Some((_, true)) = edit {
-                self.c.rect((94, y + 14, w + 4, 24), 0xB4432F);
-            }
-            self.c.text(96, y + 12, &t, CREAM, BODY);
-            if edit.is_some() {
-                self.c.rect((97 + w, y + 14, 2, 24), SUN);
-            }
-        }
-        self.c.clip = (0, H);
-        // nút bị cuộn khuất một phần: chỉ bấm được phần còn thấy
-        for (id, r) in &mut self.spots {
-            if matches!(id, Id::Name(_) | Id::Forget(_)) {
-                let (a, b) = (r.1.max(LIST.0), (r.1 + r.3).min(LIST.1));
-                (r.1, r.3) = (a, b - a);
-            }
-        }
-        if total > room {
-            self.c.rect((414, LIST.0, 8, room), WOOD_DARK);
-            self.c.rect((414, LIST.0 + self.scroll * room / total, 8, room * room / total), SHELL);
+        self.caught = reels;
+        let frames = engine::FRAMES.load(SeqCst);
+        let share = if frames == 0 { "–".into() } else { format!("{:.0}%", 100.0 * engine::INSIDE.load(SeqCst) as f64 / frames as f64) };
+        let t = engine::worked_secs();
+        let time = if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) };
+        for (y, n, cap) in [(434, reels.to_string(), tr("lượt kéo cá", "fish reeled")), (520, share, tr("giữ cá trong thanh", "fish kept in bar")), (606, time, tr("thời gian câu", "time fishing"))] {
+            self.c.text(52, y, &n, SUN, Look { scale: 3, outline: true, ..HEAD });
+            self.c.text(52, y + 43, cap, CREAM, BODY);
         }
     }
 
@@ -440,7 +373,7 @@ impl Ui {
             self.spots.push((id, (TRACK.0, y + 28, TRACK.1, 24)));
             self.c.panel(Kind::Well, (TRACK.0, y + 32, TRACK.1, 16), 0x1C80B8, if self.focus == Some(id) { SUN } else { BARK }, false);
             let x = (v - s.opt.min) * (TRACK.1 - 20) / (s.opt.max - s.opt.min);
-            self.c.sprite(sea::BOBBER, TRACK.0 + x, y + 30, 4, false, 0);
+            self.c.sprite(sea::BOBBER, TRACK.0 + x, y + 30, 4, false);
         }
         self.c.text(472, 611, tr("Bật/tắt", "Start/stop"), CREAM, BODY);
         self.c.right(744, 611, tr("Thoát", "Quit"), CREAM);
@@ -455,7 +388,7 @@ impl Ui {
         self.spots.push((Id::Top, (472, 650, 356, 36)));
         self.c.panel(Kind::Well, (792, 652, 36, 32), WOOD_DARK, if self.focus == Some(Id::Top) { SUN } else { BARK }, false);
         if TOPMOST.get() == 1 {
-            self.c.sprite(sea::TICK, 800, 659, 3, false, 0);
+            self.c.sprite(sea::TICK, 800, 659, 3, false);
         }
     }
 
@@ -465,14 +398,12 @@ impl Ui {
             self.hover = now.map(|id| (id, Instant::now()));
         }
         let Some((id, since)) = self.hover else { return };
-        if since.elapsed() < Duration::from_millis(600) || self.pressed.is_some() || self.editing.is_some() {
+        if since.elapsed() < Duration::from_millis(600) || self.pressed.is_some() {
             return;
         }
         let t = match id {
             Id::Slide(2) => tr("Thanh lắc qua lại thì tăng, đuổi cá chậm thì giảm", "Raise it if the bar wobbles, lower it if the bar lags behind the fish"),
             Id::Key(_) => tr("Bấm rồi nhấn phím mới", "Click, then press a new key"),
-            Id::Name(_) => tr("Bấm để đổi tên cần", "Click to rename"),
-            Id::Forget(_) => tr("Xoá mẫu này để macro học lại từ đầu", "Delete this rod so the macro learns it again"),
             Id::Min => tr("Thu nhỏ", "Minimize"),
             Id::Close => tr("Đóng", "Close"),
             _ => return,
@@ -517,29 +448,10 @@ impl Ui {
         Act::None
     }
 
-    pub fn wheel(&mut self, up: bool) {
-        self.scroll += if up { -ROW } else { ROW };
-    }
-
-    // Rời khỏi ô đang sửa / nút đang chờ
+    // Rời khỏi nút đang chờ phím
     pub fn leave(&mut self, to: Option<Id>) {
-        let same = |k: &Arc<Skin>, i: usize| vision::library().get(i).is_some_and(|s| Arc::ptr_eq(s, k));
         if self.asking.is_some() && !matches!(to, Some(Id::Key(_))) {
             self.end_ask();
-        }
-        if self.sure.as_ref().is_some_and(|k| !matches!(to, Some(Id::Forget(i)) if same(k, i))) {
-            self.sure = None;
-        }
-        if self.editing.as_ref().is_some_and(|e| !matches!(to, Some(Id::Name(i)) if same(&e.0, i))) {
-            self.commit();
-        }
-    }
-
-    fn commit(&mut self) {
-        if let Some((k, name, _)) = self.editing.take() {
-            if name.trim() != k.name() && !k.rename(&name) {
-                self.say(tr("Tên này trùng hoặc có ký tự không dùng được.", "That name is taken or has characters that can't be used."));
-            }
         }
     }
 
@@ -553,7 +465,6 @@ impl Ui {
     }
 
     fn click(&mut self, id: Id) -> Act {
-        let rod = |i: usize| vision::library().get(i).cloned();
         match id {
             Id::Lang => {
                 self.note = None;
@@ -578,19 +489,6 @@ impl Ui {
                 self.keys_back = None;
                 engine::KEYS_OFF.store(true, SeqCst);
             }
-            Id::Name(i) => match &mut self.editing {
-                Some(e) => e.2 = false,
-                None => self.editing = rod(i).map(|k| { let n = k.name(); (k, n, true) }),
-            },
-            Id::Forget(i) => {
-                if let Some(k) = rod(i) {
-                    if self.sure.take().is_some_and(|s| Arc::ptr_eq(&s, &k)) {
-                        vision::forget(&k);
-                    } else {
-                        self.sure = Some(k);
-                    }
-                }
-            }
             Id::Slide(_) => {}
         }
         Act::None
@@ -610,15 +508,6 @@ impl Ui {
                 mine.set(vk);
                 config::save();
                 self.end_ask();
-            }
-            return Act::None;
-        }
-        if self.editing.is_some() {
-            match k {
-                VK_RETURN => self.commit(),
-                VK_ESCAPE => self.editing = None,
-                VK_TAB => self.commit(),
-                _ => return Act::None, // chữ gõ vào đi qua typed()
             }
             return Act::None;
         }
@@ -643,29 +532,11 @@ impl Ui {
                     config::save();
                 }
             }
-            VK_UP | VK_DOWN => self.wheel(k == VK_UP),
             _ => {}
         }
         Act::None
     }
-
-    // shortcut: ô tên chỉ gõ thêm/xoá ở cuối, không có con trỏ giữa chữ; đủ cho tên cần
-    pub fn typed(&mut self, c: char) {
-        let Some((_, t, all)) = &mut self.editing else { return };
-        if c == '\u{8}' {
-            if *all { t.clear() } else { t.pop(); }
-        } else if c >= ' ' && c != '\u{7f}' {
-            if *all { t.clear() }
-            if t.chars().count() < 60 {
-                t.push(c);
-            }
-        } else {
-            return;
-        }
-        *all = false;
-    }
 }
-
 
 fn key_name(vk: i32) -> String {
     if (0x70..=0x87).contains(&vk) {
@@ -703,14 +574,11 @@ fn shots() {
     snap(&mut u, "ui2");
     engine::set_gauge(560.0, Some((260.0, 311.0)));
     ENGLISH.set(1);
-    let r = u.spots.iter().find(|s| s.0 == Id::Name(0)).unwrap().1;
-    u.mouse_down(r.0 + 5, r.1 + 5);
-    u.mouse_up(r.0 + 5, r.1 + 5);
     snap(&mut u, "ui3");
     ENGLISH.set(0);
 }
 
-// Mọi trạng thái, ngôn ngữ và số lượng cần đều phải vẽ được
+// Mọi trạng thái, ngôn ngữ đều phải vẽ được
 #[test]
 fn every_stage_draws() {
     let mut u = Ui::new();

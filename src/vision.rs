@@ -18,7 +18,7 @@ pub struct Frame {
 impl Frame {
     #[inline]
     fn px(&self, x: i32, y: i32) -> u32 {
-        self.p[(y * self.w + x) as usize]
+        self.p.get((y * self.w + x) as usize).map_or(0, |c| *c) // cửa sổ game bị thu nhỏ giữa chừng thì hàng dưới không còn
     }
     fn diff(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> i32 {
         gap(self.px(x1, y1), self.px(x2, y2))
@@ -67,10 +67,35 @@ fn edge(f: &Frame, x: i32, y: i32, min: i32) -> bool {
     (-2..=3).any(|k| f.diff(x - 5, y, x + k, y) >= min && f.diff(x + 6, y, x - 5, y) + f.diff(x + k, y, x + 6, y) >= min)
 }
 
+// Thanh tiến trình dưới thanh câu: ruột cao 9 px đồng màu theo chiều dọc, khác hẳn cảnh ở trên và dưới, dài đúng 418 px.
+// Hầu hết cần giữ nguyên nó dù thanh câu có trang trí che kín hai mép
+fn progress(f: &Frame, t: i32) -> bool {
+    let a = t + 83; // hàng viền trên
+    let column = |x: i32| {
+        [2, 4, 6, 8].iter().all(|k| f.diff(x, a + 1, x, a + k) < 9 || f.diff(x, a + 9, x, a + k) < 9)
+            && f.diff(x, a + 1, x, a + 9) < 14
+            && f.diff(x, a - 1, x, a + 1) >= 10
+            && f.diff(x, a + 11, x, a + 9) >= 10
+    };
+    let (mut hit, mut n) = (0, 0);
+    for x in (CX - HALF_PROG + 4..CX + HALF_PROG - 3).step_by(6) {
+        hit += column(x) as i32;
+        n += 1;
+        if n - hit > 14 {
+            return false; // 70 cột, cho hỏng 1/5 vì hiệu ứng bay ngang
+        }
+    }
+    let end = |x: i32, d: i32| [2, 5, 8].iter().filter(|k| f.diff(x - d * 5, a + **k, x + d * 5, a + **k) >= 10).count() >= 2;
+    end(CX - HALF_PROG, 1) && end(CX + HALF_PROG, 1)
+}
+
 // None = không có giao diện; Some(true) = vạch cá đang ở chính giữa
 pub fn layout(f: &Frame, t: i32) -> Option<bool> {
-    if t < 2 || t + 92 >= f.h {
+    if t < 2 || t + 95 >= f.h {
         return None;
+    }
+    if progress(f, t) {
+        return Some(centred(f, t));
     }
     let (mut l, mut r, mut n) = (0, 0, 0);
     for y in (t + 18..=t + 44).step_by(2) {
@@ -85,28 +110,32 @@ pub fn layout(f: &Frame, t: i32) -> Option<bool> {
     if p < 4 {
         return None;
     }
+    Some(centred(f, t))
+}
+
+fn centred(f: &Frame, t: i32) -> bool {
     let (mut same, mut stand, mut m) = (0, 0, 0);
     for y in (t + 8..=t + 56).step_by(3) {
         same += (f.diff(CX, y, CX, t + 54) < 30) as i32;
         stand += (f.diff(CX, y, CX - 9, y) > 14 || f.diff(CX, y, CX + 9, y) > 14) as i32;
         m += 1;
     }
-    Some(same as f64 >= m as f64 * 0.85 && stand as f64 >= m as f64 * 0.6)
+    same as f64 >= m as f64 * 0.85 && stand as f64 >= m as f64 * 0.6
 }
 
 pub fn find(f: &Frame, need_centre: bool) -> Option<i32> {
-    let (mut first, mut last) = (-1, -1);
+    if let Some(t) = (2..f.h - 95).rev().find(|&t| progress(f, t)) {
+        return Some(t);
+    }
+    // cảnh nhiều sọc có thể tạo ra vài hàng giả: lấy đoạn khớp dài nhất
+    let (mut best, mut n) = ((0, 0), 0);
     for t in 2..f.h - 92 {
-        if layout(f, t).is_some_and(|c| c || !need_centre) {
-            if first < 0 {
-                first = t;
-            }
-            last = t;
-        } else if first >= 0 {
-            break;
+        n = if layout(f, t).is_some_and(|c| c || !need_centre) { n + 1 } else { 0 };
+        if n > best.0 {
+            best = (n, t - n / 2);
         }
     }
-    (first >= 0).then(|| (first + last) / 2)
+    (best.0 > 0).then_some(best.1)
 }
 
 // Cần trang trí che cả mép track: so với cảnh trước đó, cả dải track đổi màu cùng lúc
@@ -128,6 +157,80 @@ pub fn selected_slot(f: &Frame) -> Option<i32> {
         m > 0 && rows.filter(|&y| low(f.px(x, y)) > 200 && low(f.px(x + inside, y)) < 150).count() as f64 >= m as f64 * 0.9
     };
     (4..f.w - 72).find(|&x| white(x, 4) && [66, 67, 65].iter().any(|k| white(x + k, -4)))
+}
+
+// Nút SHAKE trong ảnh cả cửa sổ game (quy về rộng 1919): chữ sáng nằm giữa đĩa tối, có vòng tròn sáng bao quanh.
+// Không dựa vào màu vòng vì vòng đổi màu liên tục. Trả về tâm nút
+pub fn shake_button(f: &Frame) -> Option<(i32, i32)> {
+    let grey = |c: u32| ((c & 255) + (c >> 8 & 255) + (c >> 16 & 255)) as i32 / 3;
+    let g: Vec<i32> = f.p.iter().map(|c| grey(*c)).collect();
+    let at = |x: i32, y: i32| if (0..f.w).contains(&x) && (0..f.h).contains(&y) { g[(y * f.w + x) as usize] } else { 0 };
+    // bảng cộng dồn số điểm sáng, để đếm nhanh trong một khung chữ nhật
+    let w = f.w as usize + 1;
+    let mut sum = vec![0i32; w * (f.h as usize + 1)];
+    for y in 0..f.h as usize {
+        let mut row = 0;
+        for x in 0..f.w as usize {
+            row += (g[y * f.w as usize + x] > 140) as i32;
+            sum[(y + 1) * w + x + 1] = sum[y * w + x + 1] + row;
+        }
+    }
+    let count = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        let i = |x: i32, y: i32| sum[y as usize * w + x as usize];
+        i(x1, y1) - i(x0, y1) - i(x1, y0) + i(x0, y0)
+    };
+    let spin: Vec<(f32, f32)> = (0..32).map(|a| (a as f32 * std::f32::consts::TAU / 32.0).sin_cos()).collect();
+    let far: Vec<[(i32, i32); 32]> = (0..68).map(|r| std::array::from_fn(|a| ((spin[a].1 * r as f32).round() as i32, (spin[a].0 * r as f32).round() as i32))).collect();
+    let ring = |cx: i32, cy: i32| {
+        (34..64usize).any(|r| {
+            let p = |r: usize, a: usize| at(cx + far[r][a].0, cy + far[r][a].1);
+            let mut miss = 0;
+            // nhảy cóc quanh vòng để chữ thường bị loại sau vài điểm
+            (0..32).map(|a| a * 13 % 32).all(|a| {
+                miss += (p(r, a).max(p(r + 1, a)) <= p(r - 5, a) + 30) as i32;
+                miss <= 5
+            })
+        })
+    };
+    for cy in (70..f.h - 70).step_by(2) {
+        for cx in (70..f.w - 70).step_by(2) {
+            let text = count(cx - 33, cy - 10, cx + 33, cy + 10);
+            // hai nửa chữ đều nhau, trên và dưới chữ trống trơn
+            if (90..700).contains(&text)
+                && count(cx - 24, cy - 24, cx + 24, cy - 12) <= 12
+                && count(cx - 24, cy + 12, cx + 24, cy + 24) <= 12
+                && (count(cx - 33, cy - 10, cx, cy + 10) * 2 - text).abs() * 2 < text
+                && ring(cx, cy)
+            {
+                return Some((cx, cy));
+            }
+        }
+    }
+    // nút nằm đè lên chữ khác thì không thấy chữ SHAKE: tìm vòng xanh của nó
+    let blue: Vec<bool> = f.p.iter().map(|c| {
+        let (r, g, b) = ((c >> 16 & 255) as i32, (c >> 8 & 255) as i32, (c & 255) as i32);
+        b > 150 && b - r > 45 && g > 90
+    }).collect();
+    let circle = |cx: i32, cy: i32| {
+        (44..67usize).step_by(2).any(|r| {
+            let mut miss = 0;
+            (0..32).map(|a| a * 8 % 32 + a / 4).all(|a| {
+                miss += !blue[((cy + far[r][a].1) * f.w + cx + far[r][a].0) as usize] as i32;
+                miss <= 3
+            })
+        })
+    };
+    // chỉ xét tâm có mép trái hoặc mép phải xanh cho nhanh (một bên có thể bị chữ che)
+    for cy in (70..f.h - 70).step_by(2) {
+        let row = &blue[(cy * f.w) as usize..][..f.w as usize];
+        for x in (0..f.w).filter(|x| row[*x as usize]) {
+            let mut near = (x + 44..x + 67).chain(x - 66..x - 43);
+            if let Some(cx) = near.find(|&cx| cx >= 70 && cx < f.w - 70 && circle(cx, cy)) {
+                return Some((cx, cy));
+            }
+        }
+    }
+    None
 }
 
 // ---- thư viện cần đã học: mỗi cần một file trong thư mục Skins ----
@@ -221,21 +324,6 @@ impl Skin {
         }
         *file = to;
         true
-    }
-
-    // Màu nổi nhất của thanh, để tô cái phao cạnh tên cần
-    pub fn tint(&self) -> u32 {
-        let (mut sum, mut all) = ([0u64; 3], 1u64);
-        for c in &self.tmpl {
-            let v = [c >> 16 & 255, c >> 8 & 255, c & 255];
-            let sat = (v.iter().max().unwrap() - v.iter().min().unwrap()) as u64;
-            let k = sat * sat + 20;
-            for i in 0..3 {
-                sum[i] += v[i] as u64 * k;
-            }
-            all += k;
-        }
-        ((sum[0] / all) << 16 | (sum[1] / all) << 8 | sum[2] / all) as u32
     }
 
     // Học lúc giao diện đang trượt thì mẫu có thể lệch dọc một hàng: vẫn là cần cũ, không lưu thêm
@@ -408,9 +496,12 @@ impl Vision {
         if (self.tries - 1) % 4 != 0 {
             return;
         }
-        let own = self.marker.clone();
-        let (top, mut best) = (self.top, 7.0);
-        let mut hit: Option<(Arc<Skin>, i32, f64, i32, Vec<u32>)> = None;
+        let (own, full) = (self.marker.clone(), self.full_w);
+        let (top, mut best, mut rank) = (self.top, 7.0, f64::MAX);
+        // vào giữa chừng hoặc đang lạc thì thanh có thể đang bị bóp; lúc mới bắt đầu thì không, thử chỉ dễ nhầm cần
+        let (squeezed, mut fill) = (self.learned || !self.centred, f64::MAX);
+        let mut part: Option<(Arc<Skin>, i32, i32, f64, i32, Vec<u32>, f64)> = None;
+        let mut hit: Option<(Arc<Skin>, i32, i32, f64, i32, Vec<u32>)> = None;
         for k in all {
             self.marker = k.marker.clone();
             for i in 0..7 {
@@ -425,6 +516,11 @@ impl Vision {
                 }
                 let (q, fx) = (self.strip(f), self.fish as i32);
                 let mut at = None;
+                if let Some(l) = self.seen_bar(f, k.w) {
+                    best = 1.0; // thấy chắc chắn, màu có thể khác lúc học
+                    hit = Some((k.clone(), l, k.w, self.fish, self.top, q));
+                    break;
+                }
                 for l in 0..=N - k.w {
                     let (mut e, mut n) = (0, 0);
                     for u in (0..k.w).step_by(2) {
@@ -434,20 +530,39 @@ impl Vision {
                         }
                     }
                     let e = e as f64 / n as f64;
-                    if e < best {
-                        best = e;
+                    if e >= 7.0 {
+                        continue;
+                    }
+                    // thanh gần trùng màu nền thì khớp ở nhiều chỗ: ưu tiên chỗ có hai mép rõ, và chính giữa nếu mới bắt đầu
+                    let step = |a: i32, b: i32| if a < 0 || b >= N { 0 } else { d(&q, a, &q, b).min(20) };
+                    let edges = step(l - 3, l + 2) + step(l + k.w - 3, l + k.w + 2);
+                    let off = if self.centred && !self.learned { (l + k.w / 2 - HALF_TRACK).abs().min(20) } else { 0 };
+                    let score = e - 0.1 * edges as f64 + 0.1 * off as f64;
+                    if score < rank {
+                        (best, rank) = (e, score);
                         at = Some(l);
                     }
                 }
                 if let Some(l) = at {
-                    hit = Some((k.clone(), l, self.fish, self.top, q));
+                    hit = Some((k.clone(), l, k.w, self.fish, self.top, q));
+                } else if squeezed && hit.is_none() {
+                    self.full_w = k.w;
+                    if let Some((e, l, w, sum)) = self.squeezed(&q, &k).filter(|b| b.3 < fill) {
+                        fill = sum;
+                        part = Some((k.clone(), l, w, self.fish, self.top, q, e));
+                    }
                 }
             }
             if best < 2.0 {
                 break; // khớp rõ ràng, khỏi thử cần khác
             }
         }
-        let Some((k, at, fish, top_hit, s)) = hit else {
+        if let (None, Some((k, l, w, fish, top, q, e))) = (&hit, part) {
+            best = e;
+            hit = Some((k, l, w, fish, top, q));
+        }
+        let Some((k, at, w, fish, top_hit, s)) = hit else {
+            self.full_w = full;
             self.top = top;
             self.marker = own;
             self.fish = HALF_TRACK as f64;
@@ -465,16 +580,78 @@ impl Vision {
         self.fish = fish;
         self.tmpl = k.tmpl.clone();
         self.full_w = k.w;
-        self.w = k.w;
+        self.w = w;
         self.left = at;
         self.scaled = false;
         self.bg = s;
-        self.bg_known = (0..N).map(|x| x < at - 6 || x >= at + k.w + 6).collect();
-        self.bar = at as f64 + (k.w - 1) as f64 / 2.0;
-        self.bar_w = k.w as f64;
+        self.bg_known = (0..N).map(|x| x < at - 6 || x >= at + w + 6).collect();
+        self.bar = at as f64 + (w - 1) as f64 / 2.0;
+        self.bar_w = w as f64;
         self.learned = true;
-        self.base_cost = best * k.w as f64 / N as f64 + 0.5;
+        self.base_cost = best * w as f64 / N as f64 + 0.5;
         self.mine = Some(k);
+    }
+
+    // Mép trái của thanh, biết trước nó rộng full: khung nào chứa nhiều cột "trong thanh" nhất mà ngoài khung ít nhất.
+    // Vệt chém hay chữ đè lên một phần vẫn tìm ra
+    fn seen_bar(&self, f: &Frame, full: i32) -> Option<i32> {
+        let (steps, usual) = steps(f, self.top)?;
+        let (mut inside, mut all) = (vec![0; N as usize + 1], vec![0; N as usize + 1]);
+        for x in 0..N as usize {
+            let ok = (x as i32 - self.fish as i32).abs() >= 8;
+            all[x + 1] = all[x] + ok as i32;
+            inside[x + 1] = inside[x] + (ok && 2 * steps[x] < usual) as i32;
+        }
+        let (mut best, mut from, mut to) = (0.0, 0, 0);
+        for l in 0..=N - full {
+            let (a, b, n) = (l as usize, (l + full) as usize, N as usize);
+            let (hit, m) = (inside[b] - inside[a], all[b] - all[a]);
+            let (stray, out) = (inside[n] - hit, all[n] - m);
+            let (hit, clear) = (hit as f64 / m.max(1) as f64, 1.0 - stray as f64 / out.max(1) as f64);
+            if hit < 0.75 || clear < 0.75 || hit + clear < best {
+                continue;
+            }
+            if hit + clear > best {
+                (best, from) = (hit + clear, l);
+            }
+            to = l;
+        }
+        (best > 0.0).then_some((from + to) / 2)
+    }
+
+    // Thanh đang bị bóp: (sai số mỗi cột, trái, rộng, điểm). Thanh đồng màu thì khúc nào cũng khớp,
+    // nên cột bỏ ra ngoài cũng tính điểm để chọn khúc dài nhất
+    fn squeezed(&self, q: &[u32], k: &Skin) -> Option<(f64, i32, i32, f64)> {
+        let fx = self.fish as i32;
+        let mut best: Option<(f64, i32, i32, f64)> = None;
+        let mut try_at = |l: i32, w: i32, step: usize| {
+            let (mut e, mut n) = (0, 0);
+            for u in (0..w).step_by(step) {
+                if (l + u - fx).abs() > 8 {
+                    e += d(q, l + u, &k.tmpl, self.map(u, w, false)).min(25);
+                    n += 1;
+                }
+            }
+            let e = e as f64 / n.max(1) as f64;
+            let sum = e * w as f64 + (20 * (N - w)) as f64; // xoáy nước che giữa thanh (tối đa 25) không được làm thanh cụt
+            if e < 9.0 && best.is_none_or(|b| sum < b.3) {
+                best = Some((e, l, w, sum));
+            }
+            best
+        };
+        let mut b = None;
+        for w in (k.w / 3..k.w).step_by(8) {
+            for l in (0..=N - w).step_by(4) {
+                b = try_at(l, w, 11);
+            }
+        }
+        let (_, l0, w0, _) = b?;
+        for w in w0 - 6..=(w0 + 6).min(k.w) {
+            for l in (l0 - 6).max(0)..=(l0 + 6).min(N - w) {
+                b = try_at(l, w, 2);
+            }
+        }
+        b
     }
 
     // Còn đang kéo cá không. Nền có thể trùng màu vạch cá, nên chỉ cần lạ không thấy được bố cục mới xét vạch cá,
@@ -483,7 +660,7 @@ impl Vision {
         layout || (odd && seen && self.fish_score > 0.85 && (!self.learned || self.fits()))
     }
 
-    fn fits(&self) -> bool {
+    pub fn fits(&self) -> bool {
         self.cost < self.base_cost * 1.5 + 2.5
     }
 
@@ -499,7 +676,8 @@ impl Vision {
         }
         if self.learned {
             let s = self.strip(f);
-            self.track_bar(&s);
+            let sure = self.seen_bar(f, self.full_w);
+            self.track_bar(&s, sure);
             self.total += 1;
             let fits = self.fits();
             if fits {
@@ -521,6 +699,11 @@ impl Vision {
             }
         } else if self.centred {
             let s = self.strip(f);
+            // thanh trơn lộ rõ ngay giữa track: biết luôn độ rộng, khỏi chờ nó trượt
+            if let Some((l, w, _)) = seam(f, self.top, self.fish as i32).filter(|b| b.2 > 0.97 && (2 * b.0 + b.1 - N).abs() <= 6) {
+                self.know(&s, l, w);
+                return true;
+            }
             self.learn(Rc::new(s)); // vào giữa chừng thì không biết thanh ở đâu, học sẽ sai
         }
         true
@@ -616,8 +799,25 @@ impl Vision {
         self.bg_known = (0..N).map(|x| x < c - bk - 1 || x > c + bk + 1).collect();
         self.learned = true;
         self.base_cost = 0.0;
-        self.track_bar(&s);
+        self.track_bar(&s, None);
         self.base_cost = self.cost;
+    }
+
+    fn know(&mut self, s: &[u32], l: i32, w: i32) {
+        (self.full_w, self.w, self.left, self.scaled) = (w, w, l, false);
+        self.tmpl = s[l as usize * K..][..w as usize * K].to_vec();
+        let fx = self.fish as i32 - l;
+        for x in (fx - 9).max(0)..(fx + 10).min(w) {
+            let from = if x < fx { (fx - 10).max(0) } else { (fx + 10).min(w - 1) } as usize * K; // vạch cá che: chép cột bên cạnh
+            for r in 0..K {
+                self.tmpl[x as usize * K + r] = self.tmpl[from + r];
+            }
+        }
+        self.bg = s.to_vec();
+        self.bg_known = (0..N).map(|x| x < l - 1 || x > l + w).collect();
+        self.learned = true;
+        self.base_cost = 0.5;
+        self.track_bar(s, Some(l));
     }
 
     fn map(&self, u: i32, width: i32, sc: bool) -> i32 {
@@ -640,13 +840,14 @@ impl Vision {
                 e += step * d(s, l + u, &self.tmpl, self.map(u, width, sc));
             }
         }
-        let e = e as f64 / N as f64 + (l as f64 + width as f64 / 2.0 - self.bar).abs() * 0.002 + if width == self.w { 0.0 } else { 0.15 };
+        let e = e as f64 / N as f64 + (l as f64 + width as f64 / 2.0 - self.bar).abs() * 0.002 + if width == self.w { 0.0 } else { 0.15 + (width - self.w).abs() as f64 * 0.01 }; // thanh co giãn dần, không nhảy vọt
         if e < b.e {
             *b = Best { e, l, w: width, scaled: sc };
         }
     }
 
-    fn track_bar(&mut self, s: &[u32]) {
+    // sure = vị trí thanh đã thấy chắc chắn bằng seam: khỏi dò, chỉ cập nhật hình đã học
+    fn track_bar(&mut self, s: &[u32], sure: Option<i32>) {
         let (fx, w, full) = (self.fish as i32, self.w, self.full_w);
         let mut o = vec![0; N as usize + 1];
         for x in 0..N {
@@ -654,15 +855,15 @@ impl Vision {
             o[x as usize + 1] = o[x as usize] + v;
         }
         let mut b = Best { e: 1e9, l: self.left, w, scaled: self.scaled };
-        for l in (0..=N - w).step_by(2) {
+        for l in (0..=N - w).step_by(2).filter(|_| sure.is_none()) {
             self.attempt(s, &o, l, w, self.scaled, 3, &mut b);
         }
         let limit = self.base_cost * 1.5 + 2.5;
-        if b.e > limit {
+        if b.e > limit && sure.is_none() {
             self.skip -= 1;
             if self.skip < 0 {
                 // thanh bị bóp/nở: dò cả độ rộng
-                for width in (full / 3..=N.min(full * 13 / 10)).step_by(8) {
+                for width in (full / 3..=N.min(full * 13 / 10)).step_by(8).filter(|x| (x - w).abs() <= 64) {
                     for l in (0..=N - width).step_by(6) {
                         self.attempt(s, &o, l, width, false, 9, &mut b);
                         self.attempt(s, &o, l, width, true, 9, &mut b);
@@ -688,8 +889,10 @@ impl Vision {
         }
         let c = b;
         b.e = 1e9;
-        for l in c.l - 2..=c.l + 2 {
-            if l >= 0 && l + c.w <= N {
+        if let Some(l) = sure {
+            b = Best { e: 0.0, l, w: full, scaled: false };
+        } else {
+            for l in (c.l - 2).max(0)..=(c.l + 2).min(N - c.w) {
                 self.attempt(s, &o, l, c.w, c.scaled, 1, &mut b);
             }
         }
@@ -703,6 +906,9 @@ impl Vision {
             }
             let i = x as usize * K;
             if x < b.l - 6 || x >= b.l + b.w + 6 {
+                if self.cost > limit {
+                    continue; // vị trí thanh có thể sai: học lúc này là biến một phần thanh thành nền, càng lúc càng lạc
+                }
                 for r in 0..K {
                     self.bg[i + r] = if self.bg_known[x as usize] { mix(self.bg[i + r], s[i + r], 3) } else { s[i + r] };
                 }
@@ -715,6 +921,50 @@ impl Vision {
             }
         }
     }
+}
+
+// Mỗi cột đổi màu bao nhiêu khi đi qua hai mép track, và mức thường thấy ở cột ngoài thanh
+fn steps(f: &Frame, top: i32) -> Option<(Vec<i32>, i32)> {
+    let at = |top: i32| {
+        let step = |x: i32| {
+            let one = |a: i32, b: i32| f.diff(L0 + x, top + a, L0 + x, top + b);
+            (one(13, 17).min(one(14, 18)) + one(48, 43).min(one(47, 42))).min(80)
+        };
+        let all: Vec<i32> = (0..N).map(step).collect();
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        let usual = sorted[N as usize * 8 / 10]; // thanh dài nhất cũng chừa lại từng này cột ở ngoài
+        (all, usual)
+    };
+    // giao diện hay rung vài pixel: lấy độ lệch dọc trúng mép track nhất
+    let best = [0, -1, 1, -2, 2, -3, 3, -4, 4].iter().map(|d| top + d).filter(|t| *t >= 0).map(at).reduce(|a, b| if b.1 > a.1 + 2 { b } else { a })?;
+    (best.1 >= 8).then_some(best)
+}
+
+// Thanh nhô khỏi track vài pixel trên và dưới. Đi dọc qua mép track thì cột ngoài thanh đổi màu (cảnh sang track),
+// cột trong thanh thì không. Nhờ vậy thấy được thanh dù nó màu gì, đổi màu lúc nào, chưa học cũng được.
+// Trả về trái, rộng, độ sạch 0..1; None nếu cảnh quá giống track hoặc thanh không rõ
+pub fn seam(f: &Frame, top: i32, fish: i32) -> Option<(i32, i32, f64)> {
+    let (steps, usual) = steps(f, top)?;
+    let near = |x: i32| (x - fish).abs() < 8;
+    let gain = |x: i32| if near(x) { 0 } else { (usual - 2 * steps[x as usize]).clamp(-usual, usual) };
+    let (mut best, mut from, mut sum) = ((0, 0, 0), 0, 0);
+    for x in 0..N {
+        if sum <= 0 {
+            (sum, from) = (0, x);
+        }
+        sum += gain(x);
+        if sum > best.0 {
+            best = (sum, from, x);
+        }
+    }
+    let (_, l, r) = best;
+    let share = |inside: bool| {
+        let all: Vec<_> = (0..N).filter(|x| !near(*x) && ((l..=r).contains(x) == inside)).collect();
+        all.iter().filter(|x| (gain(**x) > 0) == inside).count() as f64 / all.len().max(1) as f64
+    };
+    let clean = share(true).min(share(false));
+    (r - l > 40 && clean > 0.8).then_some((l, r - l + 1, clean))
 }
 
 // Giữ chuột = thanh sang phải, thả = sang trái
@@ -743,4 +993,4 @@ impl Pilot {
 }
 
 #[cfg(test)]
-mod sim;
+pub mod sim;

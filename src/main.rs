@@ -106,18 +106,12 @@ unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
             let a = with(|u| u.mouse_up(x, y));
             act(h, a.unwrap_or(Act::None));
         }
-        WM_MOUSEWHEEL => {
-            with(|u| u.wheel((w >> 16) as i16 > 0));
-        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if m == WM_SYSKEYDOWN && w as u16 == VK_F4 {
                 return DefWindowProcW(h, m, w, l);
             }
             let a = with(|u| u.key(w as i32, GetKeyState(VK_SHIFT as i32) < 0));
             act(h, a.unwrap_or(Act::None));
-        }
-        WM_CHAR => {
-            with(|u| char::from_u32(w as u32).map(|c| u.typed(c)));
         }
         WM_KILLFOCUS => {
             with(|u| u.leave(None));

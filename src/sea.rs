@@ -18,13 +18,13 @@ pub type Sprite = &'static str;
 pub fn size(s: Sprite) -> (i32, i32) {
     (s.lines().map(str::len).max().unwrap_or(0) as i32, s.lines().count() as i32)
 }
-// Gọi f(x, y, màu) cho từng ô có màu; ô 'x' lấy màu tint
-pub fn each(s: Sprite, tint: u32, flip: bool, mut f: impl FnMut(i32, i32, u32)) {
+// Gọi f(x, y, màu) cho từng ô có màu
+pub fn each(s: Sprite, flip: bool, mut f: impl FnMut(i32, i32, u32)) {
     let w = size(s).0;
     for (y, row) in s.lines().enumerate() {
         for (x, c) in row.bytes().enumerate().filter(|(_, c)| *c != b'.' && *c != b' ') {
             let x = x as i32;
-            f(if flip { w - 1 - x } else { x }, y as i32, if c == b'x' { tint } else { ink(c) });
+            f(if flip { w - 1 - x } else { x }, y as i32, ink(c));
         }
     }
 }
@@ -225,19 +225,6 @@ g...gg.
 gg.gg..
 .ggg...
 ..g....";
-pub const ROD: Sprite = "\
-..........nn
-.........nN.
-........nN.d
-.......nN..d
-......nN...d
-.....nN....d
-....nN....kkk
-...nN....kxxxk
-.ddN.....kxxxk
-dldk.....kwwwk
-.dNk......kkk
-NN...........";
 
 pub fn blend(a: u32, b: u32, k: f64) -> u32 {
     [0, 8, 16].iter().map(|i| (((a >> i & 255) as f64 * (1.0 - k) + (b >> i & 255) as f64 * k) as u32) << i).sum()
@@ -283,7 +270,7 @@ fn dot(d: &mut [u32], x: i32, y: i32, c: u32) {
 }
 
 fn draw(d: &mut [u32], s: Sprite, x: i32, y: i32, flip: bool, far: f64) {
-    each(s, 0, flip, |i, j, c| dot(d, x + i, y + j, if far > 0.0 { blend(c, FAR, far) } else { c }));
+    each(s, flip, |i, j, c| dot(d, x + i, y + j, if far > 0.0 { blend(c, FAR, far) } else { c }));
 }
 
 fn line(d: &mut [u32], (x0, y0): (i32, i32), (x1, y1): (i32, i32), c: u32) {

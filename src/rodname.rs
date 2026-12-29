@@ -9,7 +9,7 @@ use windows::Storage::Streams::DataWriter;
 const W: i32 = 63; // lòng ô
 const ZOOM: i32 = 4;
 
-// Chỉ giữ chữ trắng: tên cần màu trắng, còn enchant/mutation đứng trước thì có màu
+// Chỉ giữ chữ trắng: tên cần màu trắng, còn enchant/mutation đứng trước thì có màu, đôi khi kèm viền trắng
 pub fn mask(f: &Frame) -> Option<(i32, Vec<u8>)> {
     let x0 = selected_slot(f)? + 2;
     let v = |x: i32, y: i32| {
@@ -19,11 +19,15 @@ pub fn mask(f: &Frame) -> Option<(i32, Vec<u8>)> {
     };
     let top = (170..f.h - 20).find(|&y| (x0..x0 + W).filter(|&x| v(x, y).0 > 200).count() as i32 > W * 9 / 10)? + 2;
     let h = f.h - 3 - top;
+    let vivid = |x: i32, y: i32| {
+        let (lo, hi) = v(x0 + x.clamp(0, W - 1), top + y.clamp(0, h - 1));
+        hi > 170 && hi - lo > 90
+    };
     let ink = (0..W * h)
         .map(|i| {
             let (x, y) = (i % W, i / W);
             let (lo, hi) = v(x0 + x, top + y);
-            if hi - lo > 34 || (x < 9 && y < 12) { 0 } else { ((lo - 90) * 255 / 165).clamp(0, 255) as u8 } // góc trái trên là số của ô
+            if hi - lo > 34 || (x < 9 && y < 12) || (-2..=2).any(|i| (-2..=2).any(|j| vivid(x + i, y + j))) { 0 } else { ((lo - 90) * 255 / 165).clamp(0, 255) as u8 } // góc trái trên là số của ô
         })
         .collect();
     Some((h, ink))
