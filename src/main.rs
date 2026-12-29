@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 mod config;
 mod engine;
+mod notes;
 mod rodname;
 mod sea;
 mod ui;

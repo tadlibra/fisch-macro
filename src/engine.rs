@@ -1,5 +1,6 @@
 // Vòng câu: quăng, shake, kéo. Chỉ đọc màn hình + giả lập chuột/phím, không can thiệp vào Roblox.
 use crate::config::{AFTER, CAST, NAV_KEY, QUIT, SHAKE_MS, SHAKE_TIMEOUT_MS, SLOT, TOGGLE};
+use crate::notes::Notes;
 use crate::rodname;
 use crate::vision::{self, Frame, Pilot, Skin, Vision};
 use std::fs::File;
@@ -324,6 +325,22 @@ impl Engine {
         unsafe { (GetClientRect(self.game, &mut r) != 0 && ClientToScreen(self.game, &mut o) != 0).then_some((o.x, o.y, r.right, r.bottom)) }
     }
 
+    // Dải thanh câu, kèm phần màn hình ngay phía trên nếu cần nhìn nốt nhạc rơi; chụp một lần để hai phần cùng lúc
+    fn capture_with(&self, sky: bool) -> Option<(Frame, Option<Frame>)> {
+        if !sky {
+            return Some((self.capture()?, None));
+        }
+        let (ox, oy, cw, ch) = self.client()?;
+        let s = cw as f64 / 1919.0;
+        let above = (ch as f64 * 0.74) as i32;
+        let x = ox + (cw as f64 / 2.0 - vision::CX as f64 * s) as i32;
+        let mut f = grab(x, oy, (vision::WIDTH as f64 * s) as i32, above + (ch as f64 * 0.255) as i32, s)?;
+        let cut = (above as f64 / s) as i32;
+        let strip = Frame { w: f.w, h: f.h - cut, p: f.p.split_off((cut * f.w) as usize) };
+        f.h = cut;
+        Some((strip, Some(f)))
+    }
+
     fn capture(&self) -> Option<Frame> {
         #[cfg(test)]
         if let Some(f) = world::with(|w| w.capture()) {
@@ -481,7 +498,7 @@ impl Engine {
         while self.ready() && ms() - start < limit {
             let f = self.capture();
             if let Some(f) = &f {
-                if (2..f.h - 92).any(|t| vision::layout(f, t).is_some()) {
+                if !vision::hotbar(f) && (2..f.h - 92).any(|t| vision::layout(f, t).is_some()) {
                     // đã vào minigame: ngừng Enter ngay; nhận nhầm thì shake tiếp
                     let bite = ms() - start;
                     let t = self.find_stable(1000);
@@ -502,7 +519,7 @@ impl Engine {
                 return None;
             }
             // shortcut: camera xoay mạnh lúc shake có thể bị nhầm là cần lạ; reel tự thoát sau 1,5 giây nếu không học được gì
-            let odd = matches!((&f, &before), (Some(f), Some(b)) if f.h == b.h && vision::appeared(b, f, self.usual_top) && vision::selected_slot(f).is_none()); // còn thanh đồ thì chỉ là chữ trên màn hình đổi
+            let odd = matches!((&f, &before), (Some(f), Some(b)) if f.h == b.h && vision::appeared(b, f, self.usual_top) && !vision::hotbar(f)); // còn thanh đồ thì chỉ là chữ trên màn hình đổi
             changed = if odd { changed + 1 } else { 0 };
             if changed == 6 {
                 self.odd = true;
@@ -539,7 +556,7 @@ impl Engine {
         let end = ms() + for_ms;
         let (mut last, mut n) = (-1, 0);
         loop {
-            let t = self.capture().filter(|f| vision::selected_slot(f).is_none()).and_then(|f| vision::find(&f, !vision::has_saved())); // còn thanh đồ là giao diện cũ đang trượt đi
+            let t = self.capture().filter(|f| !vision::hotbar(f)).and_then(|f| vision::find(&f, !vision::has_saved())); // còn thanh đồ là giao diện cũ đang trượt đi
             match t {
                 Some(t) if (t - last).abs() <= 1 => {
                     n += 1;
@@ -565,17 +582,17 @@ impl Engine {
     fn reel(&mut self, mut top: i32) {
         let Some(mut last) = self.capture() else { return };
         let mut v = Vision::begin(&last, top, self.odd);
-        let mut p = Pilot::default();
+        let (mut p, mut notes, mut pic) = (Pilot::default(), Notes::default(), 0.0);
         log(format!("reel top {top}{}", if v.learned { format!(" reuse w {}", v.bar_w) } else { String::new() }));
         shot(&last, "start");
         let t0 = secs();
         let (mut alive, mut told, mut slots) = (t0, false, 0);
         let mut push = (t0, 0.0); // lúc bắt đầu giữ chuột và vị trí thanh khi đó; khoảng 2 giây đầu game giữ thanh đứng yên
         while self.ready() {
-            let Some(f) = self.capture() else { break };
+            let Some((f, sky)) = self.capture_with(v.musical()) else { break };
             let t = secs();
             // thanh đồ hiện lại là cá đã lên hoặc đã mất: bấm chuột tiếp chỉ làm cần giật
-            slots = if vision::selected_slot(&f).is_some() { slots + 1 } else { 0 };
+            slots = if vision::hotbar(&f) { slots + 1 } else { 0 };
             if slots >= 2 {
                 break;
             }
@@ -621,7 +638,17 @@ impl Engine {
                     shot(&last, "learned");
                 }
                 ROD.lock().unwrap().clone_from(&v.mine);
-                let on = p.hold(v.fish, v.bar, v.bar_w, t);
+                let aim = sky.map_or(v.fish, |sky| {
+                    let line = (sky.h + top) as f64;
+                    notes.look(&sky, line, t);
+                    if t - pic > 0.5 {
+                        pic = t;
+                        shot(&sky, "sky");
+                    }
+                    log(format!("notes line {line:.0}{}", notes.describe(t)));
+                    notes.aim(v.fish, v.bar_w, line, t)
+                });
+                let on = p.hold(v.fish, aim, v.bar, v.bar_w, t);
                 if !on || !HELD.load(SeqCst) || t - t0 < 2.5 {
                     push = (t, v.bar);
                 } else if t - push.0 > 0.6 {

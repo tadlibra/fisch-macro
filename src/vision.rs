@@ -148,6 +148,13 @@ pub fn appeared(before: &Frame, f: &Frame, t: i32) -> bool {
     n as f64 > m as f64 * 0.7
 }
 
+// Thanh đồ đang hiện, kể cả khi không cầm gì: mép trên của 9 ô tối hẳn đi trên cùng một hàng. Lúc kéo cá thanh đồ luôn ẩn
+pub fn hotbar(f: &Frame) -> bool {
+    let sum = |x: i32, y: i32| [0, 8, 16].iter().map(|s| (f.px(x, y) >> s & 255) as i32).sum::<i32>();
+    let line = |y: i32| (114..728).step_by(4).filter(|&x| sum(x, y - 1) - sum(x, y + 1) >= 15).count() >= 115; // trên 154 cột
+    selected_slot(f).is_some() || (f.h > 202 && (194..=200).any(line))
+}
+
 // Ô đồ đang cầm có viền trắng rộng 67 px quanh nền tối; trả về x của viền trái
 pub fn selected_slot(f: &Frame) -> Option<i32> {
     let low = |c: u32| (c & 255).min(c >> 8 & 255).min(c >> 16 & 255);
@@ -488,7 +495,12 @@ impl Vision {
 
     // Tìm cần đã biết khớp nhất với khung hình (kể cả khi cá đã chạy khỏi giữa)
     fn reuse(&mut self, f: &Frame) {
-        let all = library();
+        let mut all = library();
+        // biết đang cầm cần nào thì không lấy dữ liệu của cần khác, trừ khi vào giữa chừng: lúc đó không tự học được
+        let held = HELD_ROD.lock().unwrap().clone();
+        if !held.is_empty() && self.centred {
+            all.retain(|k| k.is_rod(&held) || k.unnamed());
+        }
         if all.is_empty() {
             return;
         }
@@ -516,6 +528,10 @@ impl Vision {
                 }
                 let (q, fx) = (self.strip(f), self.fish as i32);
                 let mut at = None;
+                // cần thanh hẹp (Duskwire) lọt vào trong thanh rộng của cần khác
+                if seam(f, self.top, self.fish as i32).is_some_and(|b| b.2 > 0.9 && b.1 > k.w + 12) {
+                    continue;
+                }
                 if let Some(l) = self.seen_bar(f, k.w) {
                     best = 1.0; // thấy chắc chắn, màu có thể khác lúc học
                     hit = Some((k.clone(), l, k.w, self.fish, self.top, q));
@@ -677,7 +693,14 @@ impl Vision {
         if self.learned {
             let s = self.strip(f);
             let sure = self.seen_bar(f, self.full_w);
-            self.track_bar(&s, sure);
+            match self.musical_bar(f) {
+                // hứng hay trượt nốt nhạc làm thanh dài ngắn liên tục: đo thẳng độ rộng, đừng so với lúc học
+                Some((l, w)) => {
+                    (self.left, self.w, self.cost) = (l, w, 0.0);
+                    (self.bar, self.bar_w) = (l as f64 + (w - 1) as f64 / 2.0, w as f64);
+                }
+                None => self.track_bar(&s, sure),
+            }
             self.total += 1;
             let fits = self.fits();
             if fits {
@@ -697,6 +720,8 @@ impl Vision {
                 self.tries = 0;
                 self.reuse(f);
             }
+        } else if let Some((l, w)) = self.musical_bar(f) {
+            self.know(&self.strip(f), l, w);
         } else if self.centred {
             let s = self.strip(f);
             // thanh trơn lộ rõ ngay giữa track: biết luôn độ rộng, khỏi chờ nó trượt
@@ -707,6 +732,21 @@ impl Vision {
             self.learn(Rc::new(s)); // vào giữa chừng thì không biết thanh ở đâu, học sẽ sai
         }
         true
+    }
+
+    // Pinion's Aria: vạch cá chuyển từ xanh ngọc ở trên sang tím ở dưới; đổi skin thì nhận theo tên
+    pub fn musical(&self) -> bool {
+        let named = |n: &str| n.to_lowercase().contains("pinion");
+        (gap(self.marker[6], 0x64e7fb) < 40 && gap(self.marker[54], 0xc996fc) < 40)
+            || named(&HELD_ROD.lock().unwrap())
+            || self.mine.as_ref().is_some_and(|k| named(&k.name()) || named(&k.rod.lock().unwrap()))
+    }
+
+    fn musical_bar(&self, f: &Frame) -> Option<(i32, i32)> {
+        if !self.musical() {
+            return None;
+        }
+        seam(f, self.top, self.fish as i32).filter(|b| b.2 > 0.9).map(|b| (b.0, b.1))
     }
 
     fn strip(&self, f: &Frame) -> Vec<u32> {
@@ -967,6 +1007,10 @@ pub fn seam(f: &Frame, top: i32, fish: i32) -> Option<(i32, i32, f64)> {
     (r - l > 40 && clean > 0.8).then_some((l, r - l + 1, clean))
 }
 
+const SPEED_UP: f64 = 1400.0; // gia tốc thanh, px/s², đo trong game với Pinion's Aria
+const LAG: f64 = 0.09; // từ lúc bấm tới lúc thấy thanh đổi hướng
+const BRAKE: f64 = 1.6; // 2 = phanh sát nút
+
 // Giữ chuột = thanh sang phải, thả = sang trái
 #[derive(Default)]
 pub struct Pilot {
@@ -974,10 +1018,12 @@ pub struct Pilot {
     vf: f64,
     vb: f64,
     t: f64,
+    sent: Vec<(f64, bool)>, // các lệnh giữ (hoặc thả) gần đây
 }
 
 impl Pilot {
-    pub fn hold(&mut self, fish: f64, bar: f64, w: f64, t: f64) -> bool {
+    // aim = chỗ thanh cần tới, bình thường chính là cá
+    pub fn hold(&mut self, fish: f64, aim: f64, bar: f64, w: f64, t: f64) -> bool {
         let dt = t - self.t;
         if let Some((pf, pb)) = self.last {
             if dt > 0.001 {
@@ -987,6 +1033,31 @@ impl Pilot {
         }
         self.last = Some((fish, bar));
         self.t = t;
+        let on = if aim == fish { self.follow(fish, bar, w) } else { self.rush(aim, bar, w) };
+        self.sent.push((t, on));
+        self.sent.retain(|s| t - s.0 < 0.4);
+        on
+    }
+
+    // Chạy tới nốt nhạc: tăng tốc hết cỡ, phanh vừa kịp dừng đúng chỗ
+    fn rush(&self, aim: f64, bar: f64, w: f64) -> bool {
+        // các cú bấm gần đây chưa hiện lên màn hình: tính xem lát nữa thanh ở đâu, nhanh bao nhiêu
+        let (mut x, mut v) = (bar + self.vb * LAG, self.vb);
+        for (i, &(from, on)) in self.sent.iter().enumerate() {
+            let to = self.sent.get(i + 1).map_or(self.t, |n| n.0);
+            let a = if on { SPEED_UP } else { -SPEED_UP };
+            let from = from.max(self.t - LAG - 0.03); // vận tốc đo được cũng trễ thêm một khung rưỡi vì làm mượt
+            if to > from {
+                v += a * (to - from);
+                x += a * (to - from) * (self.t - (from + to) / 2.0).min(LAG);
+            }
+        }
+        let wall = w / 2.0 + 20.0; // đâm vào đầu track là nảy ngược ra cả trăm pixel
+        let target = aim.min(2.0 * HALF_TRACK as f64 - wall).max(wall);
+        target - x - v * v.abs() / (BRAKE * SPEED_UP) > 0.0
+    }
+
+    fn follow(&self, fish: f64, bar: f64, w: f64) -> bool {
         let target = (w / 2.0).max((2.0 * HALF_TRACK as f64 - w / 2.0).min(fish));
         target - bar + config::KD.get() as f64 / 100.0 * (if target == fish { self.vf } else { 0.0 } - self.vb) > 0.0
     }

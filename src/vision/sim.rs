@@ -125,7 +125,7 @@ fn six_rods() {
                 spent += ms;
                 slow = slow.max(ms);
                 writeln!(trace, "{name} {} {t} {:.1} {:.1} {} {:.3} {}", shrink as i32, v.fish, v.bar, v.bar_w, v.cost, v.learned as i32).unwrap();
-                hold = v.learned && p.hold(v.fish, v.bar, v.bar_w, t as f64 * 0.016);
+                hold = v.learned && p.hold(v.fish, v.fish, v.bar, v.bar_w, t as f64 * 0.016);
                 if v.learned {
                     let e = (v.bar - bar).abs();
                     err += e;
@@ -279,4 +279,45 @@ fn sees_shake_button() {
         let f = Frame { w: 1920, h: 1009, p: std::fs::read(&p).unwrap().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
         assert_eq!(shake_button(&f).is_some(), p.file_name().unwrap().to_string_lossy().starts_with("shake"), "{p:?}");
     }
+}
+
+// Không cầm gì thì không ô nào sáng viền, nhưng thanh đồ vẫn đang hiện (màu đo từ ảnh chụp game)
+#[test]
+fn hotbar_without_item() {
+    let mut f = Frame { w: WIDTH, h: 261, p: vec![0x3B2A26; (WIDTH * 261) as usize] };
+    assert!(!hotbar(&f));
+    for y in 197..261 {
+        for x in 111..731 {
+            f.p[(y * WIDTH + x) as usize] = 0x110D0D;
+        }
+    }
+    assert!(selected_slot(&f).is_none() && hotbar(&f));
+}
+
+// Duskwire thanh rất hẹp, lọt vào trong thanh của cần khác: không được lấy dữ liệu của nó cho cần đó
+#[test]
+fn other_rods_do_not_use_duskwire() {
+    let _one = ONE.lock();
+    let dir = std::env::temp_dir().join("fisch_dusk_test");
+    for held in ["Fast Rod", ""] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy("Skins/Duskwire.skin", dir.join("Duskwire.skin")).unwrap();
+        load_skins(&dir).unwrap();
+        *HELD_ROD.lock().unwrap() = held.into();
+        let mut f = Frame { w: WIDTH, h: 257, p: vec![0x50403A; (WIDTH * 257) as usize] };
+        let top = 87;
+        let mut fill = |x0: i32, x1: i32, y0: i32, y1: i32, c: u32| (y0..y1).for_each(|y| (x0..x1).for_each(|x| f.p[(y * WIDTH + x) as usize] = c));
+        fill(L0, L0 + N, top + 16, top + 46, 0x202028); // track
+        fill(CX - 117, CX + 117, top + 11, top + 51, 0x3C6E9A); // thanh rộng 234
+        fill(CX - 4, CX + 5, top, top + 61, 0xFFFFFF); // vạch cá trắng như Duskwire
+        let mut v = Vision::begin(&f, top, true);
+        for _ in 0..5 {
+            v.update(&f, true);
+        }
+        println!("held {held:?} learned {} w {} from {:?}", v.learned, v.bar_w, v.mine.as_ref().map(|k| k.name()));
+        assert!(!v.learned || (v.bar_w - 234.0).abs() < 6.0, "{held:?}: w {}", v.bar_w);
+    }
+    HELD_ROD.lock().unwrap().clear();
+    let _ = std::fs::remove_dir_all(&dir);
 }
