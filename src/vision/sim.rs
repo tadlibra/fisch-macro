@@ -195,17 +195,27 @@ fn replay() {
     load_skins(&Path::new(&dir).join("Skins")).unwrap();
     let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".raw").map(String::from)).collect();
     names.sort();
+    *HELD_ROD.lock().unwrap() = std::env::var("FISCH_ROD").unwrap_or_default();
     let mut v: Option<(Vision, i32)> = None;
-    let mut old = false;
+    let (mut old, mut t0) = (false, 0);
     for n in names {
+        let ms: i32 = n.parse().unwrap_or(0);
         let f = load(&dir, &n);
         let on = (2..f.h - 92).any(|t| layout(&f, t).is_some());
         if v.is_none() || (on && !old) {
             if let Some(t) = find(&f, false) {
                 v = Some((Vision::begin(&f, t, false), t));
+                t0 = ms;
             }
         }
         old = on;
+        // như engine: giây đầu giao diện còn trượt nên dò lại chỗ
+        if let Some((v, t)) = v.as_mut().filter(|_| ms - t0 < 1000) {
+            let near = [0, -1, 1].iter().any(|d| layout(&f, *t + d).is_some());
+            if let Some(m) = find(&f, false).filter(|m| !near || (2..=20).contains(&(m - *t).abs())) {
+                (*v, *t) = (Vision::begin(&f, m, false), m);
+            }
+        }
         if let Some((v, t)) = &mut v {
             let l = [0, -1, 1].iter().any(|d| layout(&f, *t + d).is_some());
             let seen = v.update(&f, l);
@@ -432,4 +442,131 @@ fn white_bar_at_the_end() {
         let (left, wide, _) = seam(&f, top, l + w / 2).unwrap();
         assert!((left - l).abs() < 3 && (wide - w).abs() < 5, "{l}: {left} {wide}");
     }
+}
+
+// Thanh Duskwire rộng hẹp theo enchant, và nốt nhạc không thấy được trên cảnh sáng: vẫn phải tìm đúng giữa thanh
+#[test]
+fn duskwire_widths_and_bright_water() {
+    let _one = ONE.lock();
+    let _ = load_skins(Path::new("Skins"));
+    *HELD_ROD.lock().unwrap() = "Duskwire".into();
+    let top = 87;
+    for (scene, track) in [(0x4B3C48, 0x121012), (0x4BFFBE, 0x123F2F)] {
+        for w in [78, 116] {
+            let draw = |mid: i32, fish: i32| {
+                let mut f = Frame { w: WIDTH, h: 257, p: vec![scene; (WIDTH * 257) as usize] };
+                let mut fill = |x0: i32, x1: i32, y0: i32, y1: i32, c: u32| (y0..y1).for_each(|y| (x0..x1).for_each(|x| f.p[((top + y) * WIDTH + L0 + x) as usize] = c));
+                fill(0, N, 16, 46, track);
+                let l = mid - w / 2;
+                (0..w).for_each(|x| fill(l + x, l + x + 1, 11, 51, 0x010101 * (48 - x).max(0) as u32));
+                fill(l, l + 1, 11, 51, 0x6E6E6E);
+                fill(fish - 4, fish + 5, 0, 61, 0xFFFFFF);
+                f
+            };
+            let mut v = Vision::begin(&draw(389, 389), top, true);
+            for i in 0..300 {
+                let (mid, fish) = (389 + i, 389 + i * 9 / 10);
+                v.update(&draw(mid, fish), true);
+                assert!(i < 3 || ((v.bar - mid as f64).abs() < 3.0 && (v.bar_w - w as f64).abs() < 5.0), "scene {scene:x} w {w} i {i}: bar {} w {} that {mid}", v.bar, v.bar_w);
+            }
+        }
+    }
+    HELD_ROD.lock().unwrap().clear();
+}
+
+// Cần có vạch cá là hình con cá (có mắt, miệng, khe đuôi). Học được cả khi bật macro giữa chừng, lúc thanh nằm ở mép
+#[test]
+fn fish_shaped_marker() {
+    let _one = ONE.lock();
+    let dir = std::env::temp_dir().join("fisch_icon_test");
+    for skins in ["", "Skins"] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !skins.is_empty() {
+            std::fs::read_dir(skins).unwrap().flatten().for_each(|e| std::fs::copy(e.path(), dir.join(e.file_name())).map(|_| ()).unwrap());
+        }
+        load_skins(&dir).unwrap();
+        let (top, w) = (87, 236);
+        let draw = |bar: f64, fish: f64, skin: u32| {
+            let mut f = Frame { w: WIDTH, h: 257, p: vec![0xF02008; (WIDTH * 257) as usize] };
+            let mut fill = |x0: i32, x1: i32, y0: i32, y1: i32, c: u32| (y0..y1).for_each(|y| (x0..x1).for_each(|x| f.p[((top + y) * WIDTH + L0 + x) as usize] = c));
+            fill(0, N, 16, 46, 0x200000);
+            fill(CX - L0 - HALF_PROG, CX - L0 + HALF_PROG, 84, 93, 0x400808);
+            let (l, a) = (bar.round() as i32 - w / 2, fish.round() as i32);
+            fill(l, l + w, 10, 52, 0x601018);
+            fill(l + 2, l + w - 2, 12, 50, 0xB02828);
+            for y in -7..56 {
+                let half = if y < 14 { 3 + (y + 7) * 8 / 21 } else if y < 41 { 11 - (y - 14) * 7 / 27 } else { 4 + (y - 41) * 7 / 14 };
+                fill(a - half, a + half + 1, y, y + 1, skin);
+            }
+            fill(a - 6, a + 7, 15, 17, 0xA04008); // miệng
+            fill(a - 5, a + 6, 53, 56, 0x702000); // khe đuôi
+            f
+        };
+        for (mut bar, mut fish) in [(389.0f64, 389.0f64), (118.0, 430.0), (118.0, 389.0)] {
+            let f = draw(bar, fish, 0xFFE040);
+            let t = find(&f, false).unwrap();
+            let mut v = Vision::begin(&f, t, false);
+            let (mut p, mut lag, mut rnd) = (Pilot::default(), VecDeque::from(vec![false; 4]), Lcg(3));
+            let (mut vb, mut goal, mut inside) = (0.0, fish, 0);
+            for i in 0..400 {
+                if i % 50 == 40 {
+                    goal = (60 + rnd.next(658)) as f64;
+                }
+                fish += ((goal - fish) * 0.06).clamp(-4.0, 4.0);
+                let skin = if i / 60 % 2 == 1 { 0xFF8020 } else { 0xFFE040 }; // bị chém thì cá đổi sang cam
+                let mut f = draw(bar, fish, skin);
+                if i >= 200 {
+                    // cá ra khỏi thanh thì game rung cả giao diện, cả ngang lẫn dọc
+                    f = f.moved(rnd.next(21) as i32 - 10);
+                    f.p.rotate_left(rnd.next(9) as usize * WIDTH as usize);
+                    if layout(&f, v.top).is_none() {
+                        f = v.follow(&f, t).unwrap_or_else(|| panic!("{i}: lạc khi rung")).0;
+                    }
+                }
+                let on = v.update(&f, true) && v.learned && p.hold(v.fish, v.fish, v.bar, v.bar_w, i as f64 * 0.02);
+                assert!(i < 8 || (v.learned && (v.bar - bar).abs() < 9.0 && (v.fish - fish).abs() < 9.0), "{skins:?} {i}: learned {} bar {}/{bar} fish {}/{fish}", v.learned, v.bar, v.fish);
+                inside += (i >= 100 && (fish - bar).abs() < w as f64 / 2.0) as i32;
+                lag.push_back(on);
+                vb += if lag.pop_front().unwrap() { 26.0 } else { -26.0 };
+                bar += vb * 0.02;
+                let half = w as f64 / 2.0;
+                if !(half..=N as f64 - half).contains(&bar) {
+                    (bar, vb) = (bar.clamp(half, N as f64 - half), -0.5 * vb);
+                }
+            }
+            assert!(inside > 270, "{inside}/300");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Thú cưng hình quả cầu xanh từng bị nhận là nút SHAKE, làm macro bật UI Navigation. Nút thật là vòng xanh ruột tối
+#[test]
+fn blue_orb_is_not_shake() {
+    for (hole, want) in [(0, false), (58, true)] {
+        let mut f = Frame { w: 600, h: 500, p: vec![0x202028; 600 * 500] };
+        for y in 0..500 {
+            for x in 0..600 {
+                let d = (x - 300) * (x - 300) + (y - 250) * (y - 250);
+                if d <= 65 * 65 && d >= hole * hole {
+                    f.p[(y * 600 + x) as usize] = 0x28C8E8;
+                }
+            }
+        }
+        assert_eq!(shake_button(&f).is_some(), want, "{hole}");
+    }
+}
+
+// Nước xanh khắp màn hình từng làm việc tìm nút SHAKE mất 10 giây, macro bỏ lỡ cả thanh câu
+#[test]
+fn blue_water_is_fast() {
+    let mut f = Frame { w: 1919, h: 1057, p: vec![0; 1919 * 1057] };
+    for (i, c) in f.p.iter_mut().enumerate() {
+        let (x, y) = (i % 1919, i / 1919);
+        *c = if y > 600 && (x / 4 + y) % 44 < 18 { 0x802090 } else { 0x3C7CD0 };
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(shake_button(&f), None);
+    assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
 }

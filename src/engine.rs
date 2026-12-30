@@ -285,12 +285,13 @@ struct Engine {
     cut_off: bool,         // lượt kéo trước bị ngắt giữa chừng (rời cửa sổ game): kéo tiếp thì vẫn là cần đó
     name_ink: Vec<u8>,     // hình chữ của tên cần lần trước, chưa đổi thì khỏi đọc lại
     dry: u32,              // số lần liên tiếp bỏ sớm vì có vẻ chưa quăng được
+    midway: Option<i32>,   // đang kéo dở lúc bật macro: chỗ thấy giao diện
     rod_slot: Option<i32>, // x của ô để cần, biết được sau lần bấm đầu tiên
 }
 
 impl Engine {
     fn new() -> Engine {
-        Engine { game: std::ptr::null_mut(), odd: false, usual_top: 87, last_slot: 0, bites: (0, 0), cut_off: false, name_ink: vec![], rod_slot: None, dry: 0 }
+        Engine { game: std::ptr::null_mut(), odd: false, usual_top: 87, last_slot: 0, bites: (0, 0), cut_off: false, name_ink: vec![], rod_slot: None, midway: None, dry: 0 }
     }
 
     fn ready(&mut self) -> bool {
@@ -383,7 +384,8 @@ impl Engine {
     }
 
     fn fishing(&mut self) {
-        let mut top = self.find_stable(0);
+        let mut top = self.find_stable(0).or(self.midway.take());
+        self.midway = None;
         if top.is_none() {
             self.mouse_into_game();
             set_stage(Stage::Equip);
@@ -461,6 +463,8 @@ impl Engine {
                     return true;
                 }
                 Some(_) => break,
+                // bật macro giữa lúc kéo mà giao diện đang rung nên find_stable() bỏ sót: vào kéo luôn, đừng bấm phím
+                None if self.capture().and_then(|f| vision::reeling(&f)).inspect(|t| self.midway = Some(*t)).is_some() => return false,
                 None if !self.wait(50) => return false,
                 None => {}
             }
@@ -587,9 +591,10 @@ impl Engine {
         shot(&last, "start");
         let t0 = secs();
         let (mut alive, mut told, mut slots) = (t0, false, 0);
+        let mut home = top; // chỗ giao diện đứng yên
         let mut push = (t0, 0.0); // lúc bắt đầu giữ chuột và vị trí thanh khi đó; khoảng 2 giây đầu game giữ thanh đứng yên
         while self.ready() {
-            let Some((f, sky)) = self.capture_with(v.musical()) else { break };
+            let Some((mut f, sky)) = self.capture_with(v.musical()) else { break };
             let t = secs();
             // thanh đồ hiện lại là cá đã lên hoặc đã mất: bấm chuột tiếp chỉ làm cần giật
             slots = if vision::hotbar(&f) { slots + 1 } else { 0 };
@@ -606,9 +611,20 @@ impl Engine {
                         self.usual_top = n;
                         self.odd = false;
                         layout = true;
-                        v = Vision::begin(&f, top, false);
+                        if v.learned && !v.centred {
+                            v.shift(n); // vào giữa chừng, giao diện đang rung chứ không phải đang trượt lên
+                        } else {
+                            v = Vision::begin(&f, top, false);
+                        }
                         log(format!("moved top {n}"));
                     }
+                }
+                home = top;
+            }
+            if !layout && v.learned {
+                if let Some((g, n)) = v.follow(&f, home) {
+                    (f, top) = (g, n);
+                    layout = true;
                 }
             }
             let seen = v.update(&f, layout || self.odd);
