@@ -654,7 +654,7 @@ impl Engine {
                     shot(&last, "learned");
                 }
                 ROD.lock().unwrap().clone_from(&v.mine);
-                let aim = sky.map_or(v.fish, |sky| {
+                let due = sky.map_or(vec![], |sky| {
                     let line = (sky.h + top) as f64;
                     notes.look(&sky, line, t);
                     if t - pic > 0.5 {
@@ -662,9 +662,9 @@ impl Engine {
                         shot(&sky, "sky");
                     }
                     log(format!("notes line {line:.0}{}", notes.describe(t)));
-                    notes.aim(v.fish, v.bar_w, line, t)
+                    notes.due(line, t)
                 });
-                let on = p.hold(v.fish, aim, v.bar, v.bar_w, t);
+                let on = p.hold(v.fish, &due, v.bar, v.bar_w, t);
                 if !on || !HELD.load(SeqCst) || t - t0 < 2.5 {
                     push = (t, v.bar);
                 } else if t - push.0 > 0.6 {

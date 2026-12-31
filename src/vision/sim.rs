@@ -125,7 +125,7 @@ fn six_rods() {
                 spent += ms;
                 slow = slow.max(ms);
                 writeln!(trace, "{name} {} {t} {:.1} {:.1} {} {:.3} {}", shrink as i32, v.fish, v.bar, v.bar_w, v.cost, v.learned as i32).unwrap();
-                hold = v.learned && p.hold(v.fish, v.fish, v.bar, v.bar_w, t as f64 * 0.016);
+                hold = v.learned && p.hold(v.fish, &[], v.bar, v.bar_w, t as f64 * 0.016);
                 if v.learned {
                     let e = (v.bar - bar).abs();
                     err += e;
@@ -401,7 +401,7 @@ fn duskwire_follows_its_note() {
                 if i > 100 { fish += ((goal - fish) * 0.06).clamp(-4.0, 4.0); }
                 let f = draw(bar, fish, i);
                 let seen = v.update(&f, false);
-                let on = seen && v.learned && p.hold(v.fish, v.fish, v.bar, v.bar_w, i as f64 * 0.02);
+                let on = seen && v.learned && p.hold(v.fish, &[], v.bar, v.bar_w, i as f64 * 0.02);
                 if i > 200 {
                     off = off.max((v.bar - bar).abs());
                     inside += ((fish - bar).abs() < half) as i32;
@@ -524,8 +524,11 @@ fn fish_shaped_marker() {
                         f = v.follow(&f, t).unwrap_or_else(|| panic!("{i}: lạc khi rung")).0;
                     }
                 }
-                let on = v.update(&f, true) && v.learned && p.hold(v.fish, v.fish, v.bar, v.bar_w, i as f64 * 0.02);
-                assert!(i < 8 || (v.learned && (v.bar - bar).abs() < 9.0 && (v.fish - fish).abs() < 9.0), "{skins:?} {i}: learned {} bar {}/{bar} fish {}/{fish}", v.learned, v.bar, v.fish);
+                let on = v.update(&f, true) && v.learned && p.hold(v.fish, &[], v.bar, v.bar_w, i as f64 * 0.02);
+                // rung ngang thì cả thanh lẫn cá cùng lệch, lái chỉ cần đúng khoảng cách giữa hai thứ
+                let (db, df) = (v.bar - bar, v.fish - fish);
+                let slack = if i < 200 { 9.0 } else { 14.0 };
+                assert!(i < 8 || (v.learned && (db - df).abs() < 9.0 && db.abs() < slack && df.abs() < slack), "{skins:?} {i}: learned {} bar {}/{bar} fish {}/{fish}", v.learned, v.bar, v.fish);
                 inside += (i >= 100 && (fish - bar).abs() < w as f64 / 2.0) as i32;
                 lag.push_back(on);
                 vb += if lag.pop_front().unwrap() { 26.0 } else { -26.0 };
@@ -569,4 +572,43 @@ fn blue_water_is_fast() {
     let start = std::time::Instant::now();
     assert_eq!(shake_button(&f), None);
     assert!(start.elapsed().as_millis() < 1500, "{:?}", start.elapsed());
+}
+
+// Evil Pitchfork: nền đất đỏ lốm đốm, thanh trắng có hai mũi tên, cá ra ngoài thì thanh đổi sang nâu tối.
+// Trước đây nhận khung lệch 23 px rồi học nhầm nửa thanh, cá vừa ra ngoài là mất dấu
+#[test]
+fn bar_that_goes_dark() {
+    let _one = ONE.lock();
+    let dir = std::env::temp_dir().join("fisch_dark_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    load_skins(&dir).unwrap();
+    let (top, w, mut rnd) = (90, 311, Lcg(5));
+    let ground: Vec<u32> = (0..WIDTH * 269).map(|_| { let k = rnd.next(70) as u32; (0x30 + k) << 16 | (5 + k / 4) << 8 | 4 }).collect();
+    let draw = |bar: i32, fish: i32| {
+        let mut f = Frame { w: WIDTH, h: 269, p: ground.clone() };
+        let mut fill = |x0: i32, x1: i32, y0: i32, y1: i32, c: u32| (y0..y1).for_each(|y| (x0..x1).for_each(|x| f.p[((top + y) * WIDTH + L0 + x) as usize] = c));
+        fill(0, N, 16, 49, 0x735048);
+        fill(0, N, 17, 48, 0x360501);
+        fill(180, 598, 83, 95, 0x615255);
+        fill(181, 597, 84, 94, 0x3C0D07);
+        let l = bar - w / 2;
+        let (body, arrow) = if (bar - fish).abs() < w / 2 { (0xF1F1F1, 0x808080) } else { (0x58342B, 0x848587) };
+        fill(l, l + w, 11, 52, body);
+        fill(l + 20, l + 46, 28, 36, arrow);
+        fill(l + w - 46, l + w - 20, 28, 36, arrow);
+        fill(fish - 4, fish + 5, 0, 62, 0x671515);
+        f
+    };
+    let f = draw(389, 389);
+    let t = find(&f, true).unwrap();
+    assert!((t - top).abs() <= 2, "đỉnh {t}");
+    let mut v = Vision::begin(&f, t, false);
+    for i in 0..200 {
+        let bar = if i < 20 { 389 } else { 389 - ((i - 20) * 6).min(230) };
+        let fish = 389 + if i < 120 { 0 } else { (i - 120) * 3 };
+        assert!(v.update(&draw(bar, fish), true), "{i}");
+        assert!(i < 8 || (v.learned && (v.bar - bar as f64).abs() < 5.0 && (v.fish - fish as f64).abs() < 5.0 && (v.bar_w - w as f64).abs() < 5.0), "{i}: bar {}/{bar} w {} fish {}/{fish}", v.bar, v.bar_w, v.fish);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

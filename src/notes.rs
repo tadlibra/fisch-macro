@@ -6,6 +6,7 @@ struct Note {
     y: f64, // đáy nốt
     t: f64,
     y0: f64,
+    t0: f64,
     speed_from: [(f64, f64); 2], // (lúc, y) cách đây 0,15-0,3 giây
     v: f64,
 }
@@ -48,7 +49,7 @@ impl Notes {
         for (x, y) in found {
             let old = self.all.iter_mut().find(|n| (n.x - x).abs() < 25.0 && y > n.y - 6.0 && (y - n.at(t)).abs() < 90.0);
             let Some(n) = old else {
-                self.all.push(Note { x, y, t, y0: y, speed_from: [(t, y); 2], v: 0.0 });
+                self.all.push(Note { x, y, t, y0: y, t0: t, speed_from: [(t, y); 2], v: 0.0 });
                 continue;
             };
             (n.x, n.y, n.t) = (x, y, t);
@@ -64,14 +65,11 @@ impl Notes {
         self.all.retain(|n| if n.falling() { n.at(t) < line + 35.0 && t - n.t < 1.5 } else { t - n.t < 0.2 });
     }
 
-    // Không có nốt thì theo cá. Có nốt thì tới hứng, nhưng đứng ở chỗ gần cá nhất còn hứng được: rời cá là tiến độ tụt, cá khó như Megalodon về 0 rất nhanh.
-    // Đợi sát giờ mới rời cá thì lại hay trượt nốt, mô phỏng cho thấy mất cá nhiều hơn
-    pub fn aim(&self, fish: f64, w: f64, line: f64, t: f64) -> f64 {
-        let half = w * 0.2; // chừa lề: thanh hay trôi quá đà vài chục pixel
-        let coming = self.all.iter().filter(|n| n.falling()).map(|n| ((line - n.at(t)) / n.v, n.x));
-        let mut due: Vec<(f64, f64)> = coming.filter(|n| n.0 > 0.03).collect(); // nốt sắp chạm: bấm gì cũng không kịp đổi nữa, về với cá luôn
-        due.sort_by(|a, b| b.0.total_cmp(&a.0));
-        due.iter().fold(fish, |aim, n| aim.clamp(n.1 - half, n.1 + half))
+    // Nốt đang rơi: (còn mấy giây, vị trí), nốt tới trước đứng trước. Giữ thêm một chút sau lúc chạm: giờ đoán có thể sớm hơn thật
+    pub fn due(&self, line: f64, t: f64) -> Vec<(f64, f64)> {
+        let mut due: Vec<(f64, f64)> = self.all.iter().filter(|n| n.falling()).map(|n| (n.left(line, t), n.x)).filter(|n| n.0 > -0.05).collect();
+        due.sort_by(|a, b| a.0.total_cmp(&b.0));
+        due
     }
 
     pub fn describe(&self, t: f64) -> String {
@@ -79,7 +77,17 @@ impl Notes {
     }
 }
 
+// Nốt rơi nhanh dần: đi được z phần đường thì hết bao nhiêu phần thời gian. Đo trên 45 nốt thật, z = 0,3u + 0,7u², lệch 20 ms
+fn spent(z: f64) -> f64 {
+    ((0.09 + 2.8 * z.clamp(0.0, 1.0)).sqrt() - 0.3) / 1.4
+}
+
 impl Note {
+    fn left(&self, line: f64, t: f64) -> f64 {
+        let now = spent(self.y / line);
+        let whole = (self.t - self.t0) / (now - spent(self.y0 / line)).max(0.01);
+        (1.0 - now) * whole - (t - self.t)
+    }
     fn at(&self, t: f64) -> f64 {
         self.y + self.v * (t - self.t)
     }
@@ -113,7 +121,7 @@ mod tests {
         draw(f, x + 29, bottom);
     }
 
-    // Đo trong game: nốt rơi 1,2-1,45 giây, thanh tăng tốc 1400 px/s², trễ 90 ms, 20 ms mỗi khung hình. Dồn từ 2 giây tới 1 giây một nốt; có một vật đứng yên cùng màu
+    // Đo trong game: nốt rơi 1,3-1,75 giây, thanh tăng tốc 1400 px/s², trễ 90 ms, 20 ms mỗi khung hình. Dồn từ 2 giây tới 1 giây một nốt; có một vật đứng yên cùng màu
     fn play(accel: f64, reach: f64, fall: f64, late: usize) -> (usize, usize, i32) {
         let (line, step) = (840.0, 1.0 / 50.0);
         let (mut notes, mut p) = (Notes::default(), Pilot::default());
@@ -136,7 +144,7 @@ mod tests {
             }
             let y = |born: f64| {
                 let u = (t - born) / fall;
-                line * (0.6 * u + 0.4 * u * u) // game cho nốt rơi nhanh dần
+                line * (0.3 * u + 0.7 * u * u) // game cho nốt rơi nhanh dần
             };
             while total < sent.len() && y(sent[total].1) >= line {
                 let x = sent[total].0;
@@ -162,8 +170,7 @@ mod tests {
                 goal = 20.0 + rnd() * 738.0;
             }
             fish += ((goal - fish) * 0.05).clamp(-4.0, 4.0);
-            let aim = notes.aim(fish, w, line, t);
-            lag.push_back(p.hold(fish, aim, bar, w, t));
+            lag.push_back(p.hold(fish, &notes.due(line, t), bar, w, t));
             vb += if lag.pop_front().unwrap() { accel } else { -accel } * step;
             bar += vb * step;
             if !(w / 2.0..=778.0 - w / 2.0).contains(&bar) {
@@ -177,10 +184,12 @@ mod tests {
     #[test]
     fn catches_every_note() {
         let mut bad = false;
-        for (accel, reach, fall) in [(1400.0, 400.0, 1.4), (1400.0, 450.0, 1.2), (1300.0, 400.0, 1.3), (1500.0, 500.0, 1.2)] {
-            let (hit, total, inside) = play(accel, reach, fall, 5);
-            println!("accel {accel} reach {reach} fall {fall}: {hit}/{total} fish inside {inside}%");
-            bad |= total <= 50 || hit + 1 < total; // nốt hiện ở đầu bên kia lúc thanh đang bám cá có thể xa quá, hết ga cũng không kịp
+        for (accel, reach, fall) in [(1400.0, 400.0, 1.6), (1400.0, 450.0, 1.4), (1300.0, 400.0, 1.5), (1600.0, 500.0, 1.4)] {
+            for late in [4, 8] {
+                let (hit, total, inside) = play(accel, reach, fall, late); // 8 = game giật
+                println!("accel {accel} reach {reach} fall {fall} late {late}: {hit}/{total} fish inside {inside}%");
+                bad |= total <= 50 || hit + 1 < total || inside < 25; // nốt hiện ở đầu bên kia lúc thanh đang bám cá có thể xa quá, hết ga cũng không kịp
+            }
         }
         assert!(!bad);
     }
@@ -194,16 +203,17 @@ mod tests {
         for i in 0..200 {
             n.look(&f, 840.0, i as f64 / 60.0);
         }
-        assert_eq!(n.aim(100.0, 233.0, 840.0, 3.4), 100.0);
+        assert!(n.due(840.0, 3.4).is_empty());
     }
 
     #[test]
-    fn stays_near_the_fish() {
+    fn knows_when_a_note_lands() {
         let mut n = Notes::default();
-        for i in 0..20 {
-            n.track(vec![(400.0, 50.0 + i as f64 * 10.0)], 840.0, i as f64 * 0.02);
+        let y = |t: f64| 840.0 * (0.3 * t / 1.6 + 0.7 * (t / 1.6).powi(2));
+        for i in 5..25 {
+            n.track(vec![(400.0, y(i as f64 * 0.04))], 840.0, i as f64 * 0.04);
         }
-        let aim = |fish| n.aim(fish, 250.0, 840.0, 0.38);
-        assert_eq!((aim(350.0), aim(100.0), aim(700.0)), (350.0, 350.0, 450.0));
+        let due = n.due(840.0, 1.0);
+        assert!(due.len() == 1 && (due[0].0 - 0.6).abs() < 0.03, "{due:?}");
     }
 }

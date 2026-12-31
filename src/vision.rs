@@ -116,12 +116,48 @@ fn dusk_outline(f: &Frame, t: i32) -> bool {
     })
 }
 
+// Bốn mép ngang của giao diện: đỉnh và đáy track, đỉnh và đáy thanh tiến trình. Lấy trung bình cả hàng nên nền lốm đốm
+// (đất đỏ trong hang) tự triệt tiêu, chỉ còn mép thật. Trả về độ rõ của mép mờ nhất, 0 nếu không phải giao diện
+fn lines(f: &Frame, t: i32) -> i32 {
+    let row = |y: i32, x0: i32, x1: i32| {
+        let (mut sum, mut n) = ([0; 3], 0);
+        for x in (x0..x1).step_by(3) {
+            let c = f.px(x, y);
+            sum = [sum[0] + (c >> 16 & 255) as i32, sum[1] + (c >> 8 & 255) as i32, sum[2] + (c & 255) as i32];
+            n += 1;
+        }
+        sum.map(|v| v * 10 / n)
+    };
+    let edge = |y: i32, x0: i32, x1: i32| {
+        let r: Vec<[i32; 3]> = (y - 2..=y + 3).map(|y| row(y, x0, x1)).collect();
+        (0..4).map(|i| (0..3).map(|c| (r[i][c] - r[i + 2][c]).abs()).max().unwrap()).max().unwrap() / 10
+    };
+    let mut least = i32::MAX;
+    for y in [t + 16, t + 48] {
+        least = least.min(edge(y, L0 + 4, L0 + N - 4));
+        if least < 15 {
+            return 0;
+        }
+    }
+    for y in [t + 83, t + 94] {
+        let (inside, beside) = (edge(y, CX - HALF_PROG + 4, CX + HALF_PROG - 4), edge(y, 100, 200).max(edge(y, 640, 740)));
+        least = least.min(inside);
+        if least < 15 || beside * 10 > inside * 6 {
+            return 0; // mép chạy suốt cả bề ngang là của cảnh
+        }
+    }
+    // giao diện đang rung ngang thì hai đầu thanh tiến trình lệch chỗ: để follow() kéo về. Lửa có thể che một đầu
+    let col = |x: i32| (86..=92).fold([0; 3], |s: [i32; 3], y| std::array::from_fn(|i| s[i] + (f.px(x, t + y) >> (8 * i) & 255) as i32));
+    let end = |x: i32| (x - 2..=x + 1).any(|x| (0..3).any(|i| (col(x - 1)[i] - col(x + 1)[i]).abs() >= 12 * 7));
+    if end(CX - HALF_PROG) || end(CX + HALF_PROG) { least } else { 0 }
+}
+
 // None = không có giao diện; Some(true) = vạch cá đang ở chính giữa
 pub fn layout(f: &Frame, t: i32) -> Option<bool> {
     if t < 2 || t + 95 >= f.h {
         return None;
     }
-    if progress(f, t) || dusk_outline(f, t) {
+    if progress(f, t) || dusk_outline(f, t) || lines(f, t) > 0 {
         return Some(centred(f, t));
     }
     let (mut l, mut r, mut n) = (0, 0, 0);
@@ -198,6 +234,12 @@ pub fn reeling(f: &Frame) -> Option<i32> {
 pub fn find(f: &Frame, need_centre: bool) -> Option<i32> {
     if let Some(t) = (2..f.h - 95).rev().find(|&t| progress(f, t)) {
         return Some(t);
+    }
+    let clear: Vec<i32> = (2..f.h - 95).map(|t| lines(f, t)).collect();
+    if let Some(&most) = clear.iter().max().filter(|m| **m > 0) {
+        let from = clear.iter().position(|v| *v == most).unwrap();
+        let run = clear[from..].iter().take_while(|v| **v * 10 >= most * 9).count();
+        return Some(2 + (from + run / 2) as i32).filter(|t| !need_centre || centred(f, *t));
     }
     // cảnh nhiều sọc có thể tạo ra vài hàng giả: lấy đoạn khớp dài nhất
     let (mut best, mut n) = ((0, 0), 0);
@@ -630,6 +672,9 @@ impl Vision {
         let (squeezed, mut fill) = (self.learned || !self.centred, f64::MAX);
         let mut part: Option<(Arc<Skin>, i32, i32, f64, i32, Vec<u32>, f64)> = None;
         let mut hit: Option<(Arc<Skin>, i32, i32, f64, i32, Vec<u32>)> = None;
+        if let Some(w) = middle(f, top).filter(|_| self.centred && !self.learned) {
+            all.retain(|k| (k.w - w).abs() <= 12); // bề rộng đã thấy rõ: mục của cần khác, hoặc mục học sai, thì bỏ qua
+        }
         for k in all {
             self.marker = k.marker.clone();
             for i in 0..7 {
@@ -842,13 +887,14 @@ impl Vision {
         if self.learned {
             let s = self.strip(f);
             // chưa lưu mà thanh thấy rõ lại rộng khác hẳn lúc học: lúc đó học nhầm, học lại
-            if self.mine.is_none() && !self.noted && self.w == self.full_w {
+            let mut sure = walled(f, self.top, self.full_w, self.left);
+            if sure.is_none() && self.mine.is_none() && !self.noted && self.w == self.full_w {
                 if let Some((l, w)) = self.steady(f, self.fish as i32).filter(|b| (b.1 - self.full_w).abs() > 4) {
                     self.know(&s, l, w);
                     self.good = 0;
                 }
             }
-            let sure = self.seen_bar(f, self.full_w);
+            sure = sure.or_else(|| self.seen_bar(f, self.full_w));
             match self.musical_bar(f) {
                 // hứng hay trượt nốt nhạc làm thanh dài ngắn liên tục: đo thẳng độ rộng, đừng so với lúc học
                 Some((l, w)) => {
@@ -890,6 +936,13 @@ impl Vision {
             }
         } else {
             let s = self.strip(f);
+            if let Some(w) = middle(f, self.top) {
+                self.spot = (0, w, if (w - self.spot.1).abs() <= 2 { self.spot.2 + 1 } else { 1 });
+                if self.spot.2 >= 5 {
+                    self.know(&s, HALF_TRACK - w / 2, w);
+                }
+                return true;
+            }
             // thanh trơn lộ rõ ngay giữa track: biết luôn độ rộng, khỏi chờ nó trượt
             if let Some((l, w, _)) = seam(f, self.top, self.fish as i32).filter(|b| b.2 > 0.92 && (2 * b.0 + b.1 - N).abs() <= 6) {
                 self.know(&s, l, w);
@@ -1261,6 +1314,45 @@ impl Vision {
     }
 }
 
+// Mép đứng rõ đến đâu ở từng cột, lấy trung bình theo chiều cao thanh. Thanh đổi màu lúc cá ra ngoài (Evil Pitchfork: trắng
+// sang nâu tối) thì hai mép vẫn còn đó
+fn walls(f: &Frame, top: i32) -> Vec<i32> {
+    let col = |x: i32| {
+        let mut sum = [0; 3];
+        for y in (18..=45).step_by(3) {
+            let c = f.px(L0 + x, top + y);
+            sum = [sum[0] + (c >> 16 & 255) as i32, sum[1] + (c >> 8 & 255) as i32, sum[2] + (c & 255) as i32];
+        }
+        sum
+    };
+    let cols: Vec<[i32; 3]> = (-2..=N + 1).map(col).collect();
+    (0..=N as usize).map(|x| (0..3).map(|c| (cols[x][c] - cols[x + 3][c]).abs()).max().unwrap() / 10).collect()
+}
+
+// Chỗ nổi bật hẳn trong dãy điểm (at, điểm): không có chỗ nào khác được quá 6 phần 10
+fn peak(all: impl Iterator<Item = (i32, i32)> + Clone) -> Option<i32> {
+    let (_, most) = all.clone().max_by_key(|a| a.1).filter(|a| a.1 >= 25)?;
+    let near = all.clone().filter(|a| a.1 * 10 >= most * 6).map(|a| a.0);
+    let (from, to) = (near.clone().min()?, near.max()?);
+    (to - from <= 6).then_some((from + to) / 2)
+}
+
+// Thanh rộng w nằm đâu: hai mép đứng cách nhau đúng w. Mép thanh có khi tình cờ cách đầu track đúng w: thấy nhiều chỗ thì
+// lấy chỗ gần nơi vừa thấy thanh (last = mép trái khi đó)
+fn walled(f: &Frame, top: i32, w: i32, last: i32) -> Option<i32> {
+    let e = walls(f, top);
+    let e: Vec<i32> = (0..e.len()).map(|x| *e[x.saturating_sub(1)..(x + 2).min(e.len())].iter().max().unwrap()).collect(); // viền dày làm mép lệch 1 px
+    let all = (0..=N - w).map(|l| (l, e[l as usize].min(e[(l + w) as usize])));
+    peak(all.clone()).or_else(|| peak(all.filter(|a| (a.0 - last).abs() < 70)))
+}
+
+// Lúc mới bắt đầu thanh đứng chính giữa: hai mép đối xứng cho biết nó rộng bao nhiêu
+fn middle(f: &Frame, top: i32) -> Option<i32> {
+    let e = walls(f, top);
+    let c = HALF_TRACK;
+    peak((25..c - 8).map(|k| (k, (-1..=1).map(|d| e[(c - k + d) as usize].min(e[(c + k + d) as usize])).max().unwrap()))).map(|k| 2 * k)
+}
+
 // Mỗi cột đổi màu bao nhiêu khi đi qua hai mép track, và mức thường thấy ở cột ngoài thanh
 fn steps(f: &Frame, top: i32) -> Option<(Vec<i32>, i32)> {
     let at = |top: i32| {
@@ -1311,8 +1403,21 @@ pub fn seam(f: &Frame, top: i32, fish: i32) -> Option<(i32, i32, f64)> {
 }
 
 const SPEED_UP: f64 = 1400.0; // gia tốc thanh, px/s², đo trong game với Pinion's Aria
-const LAG: f64 = 0.09; // từ lúc bấm tới lúc thấy thanh đổi hướng
+const LAG: f64 = 0.15; // từ lúc bấm tới lúc thấy thanh đổi hướng. Đo được cỡ 0,08 lúc máy rảnh, game giật thì dài hơn nhiều; đoán thiếu là thanh lắc qua lắc lại, đoán dư gần như không sao
 const BRAKE: f64 = 1.6; // 2 = phanh sát nút
+const CALM: f64 = 300.0; // px/s
+const REACH: f64 = 0.15; // giữa thanh được lệch khỏi nốt mấy phần bề rộng thanh; 0,5 là nốt chạm mép
+
+// Chạy tới aim: tăng tốc hết cỡ, phanh vừa kịp dừng đúng chỗ
+fn rush(aim: f64, x: f64, v: f64, w: f64) -> bool {
+    let wall = w / 2.0 + 40.0; // đâm vào đầu track là nảy ngược ra cả trăm pixel
+    aim.min(2.0 * HALF_TRACK as f64 - wall).max(wall) - x - v * v.abs() / (BRAKE * SPEED_UP) > 0.0
+}
+
+// Chỗ gần cá nhất mà còn hứng được các nốt, nốt rơi trước được ưu tiên
+fn between(fish: f64, notes: &[(f64, f64)], reach: f64) -> f64 {
+    notes.iter().rev().fold(fish, |aim, n| aim.clamp(n.1 - reach, n.1 + reach))
+}
 
 // Giữ chuột = thanh sang phải, thả = sang trái
 #[derive(Default)]
@@ -1322,11 +1427,12 @@ pub struct Pilot {
     vb: f64,
     t: f64,
     sent: Vec<(f64, bool)>, // các lệnh giữ (hoặc thả) gần đây
+    calm: bool,             // lượt này có nốt nhạc: lúc chờ nốt đừng phóng theo cá, nốt mới hiện ra sẽ không kịp phanh
 }
 
 impl Pilot {
-    // aim = chỗ thanh cần tới, bình thường chính là cá
-    pub fn hold(&mut self, fish: f64, aim: f64, bar: f64, w: f64, t: f64) -> bool {
+    // notes = nốt nhạc phải hứng (còn mấy giây nữa chạm thanh, vị trí), nốt tới trước đứng trước
+    pub fn hold(&mut self, fish: f64, notes: &[(f64, f64)], bar: f64, w: f64, t: f64) -> bool {
         let dt = t - self.t;
         if let Some((pf, pb)) = self.last {
             if dt > 0.001 {
@@ -1336,15 +1442,15 @@ impl Pilot {
         }
         self.last = Some((fish, bar));
         self.t = t;
-        let on = if aim == fish { self.follow(fish, bar, w) } else { self.rush(aim, bar, w) };
+        self.calm |= !notes.is_empty();
+        let on = if notes.is_empty() { self.follow(fish, bar, w) } else { self.catch(fish, bar, w, notes) };
         self.sent.push((t, on));
         self.sent.retain(|s| t - s.0 < 0.4);
         on
     }
 
-    // Chạy tới nốt nhạc: tăng tốc hết cỡ, phanh vừa kịp dừng đúng chỗ
-    fn rush(&self, aim: f64, bar: f64, w: f64) -> bool {
-        // các cú bấm gần đây chưa hiện lên màn hình: tính xem lát nữa thanh ở đâu, nhanh bao nhiêu
+    // Các cú bấm gần đây chưa hiện lên màn hình: lát nữa thanh ở đâu, nhanh bao nhiêu
+    fn ahead(&self, bar: f64) -> (f64, f64) {
         let (mut x, mut v) = (bar + self.vb * LAG, self.vb);
         for (i, &(from, on)) in self.sent.iter().enumerate() {
             let to = self.sent.get(i + 1).map_or(self.t, |n| n.0);
@@ -1355,12 +1461,21 @@ impl Pilot {
                 x += a * (to - from) * (self.t - (from + to) / 2.0).min(LAG);
             }
         }
-        let wall = w / 2.0 + 20.0; // đâm vào đầu track là nảy ngược ra cả trăm pixel
-        let target = aim.min(2.0 * HALF_TRACK as f64 - wall).max(wall);
-        target - x - v * v.abs() / (BRAKE * SPEED_UP) > 0.0
+        (x, v)
+    }
+
+    // Có nốt là tới đứng dưới nốt ngay, chỉ nghiêng về phía cá trong tầm còn chắc hứng được. Đã thử bám cá tới lúc vừa kịp mới
+    // ra: mô phỏng thì đẹp nhưng trong game thật thanh quay về trễ, trượt cả chục nốt trong hai phút
+    fn catch(&self, fish: f64, bar: f64, w: f64, notes: &[(f64, f64)]) -> bool {
+        let (x, v) = self.ahead(bar);
+        rush(between(fish, notes, REACH * w), x, v, w)
     }
 
     fn follow(&self, fish: f64, bar: f64, w: f64) -> bool {
+        let v = self.ahead(bar).1;
+        if self.calm && v.abs() > CALM {
+            return v < 0.0;
+        }
         let target = (w / 2.0).max((2.0 * HALF_TRACK as f64 - w / 2.0).min(fish));
         target - bar + config::KD.get() as f64 / 100.0 * (if target == fish { self.vf } else { 0.0 } - self.vb) > 0.0
     }
